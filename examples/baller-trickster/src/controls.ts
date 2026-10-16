@@ -3,7 +3,7 @@ import type { Component } from '@egonitida/core';
 import * as Baller from '#src/baller.ts';
 
 /**
- * How the baller is played, with a pad first: the left stick places her left foot and the right stick her right, ahead and back, out and in; the triggers lift them; Triangle, or R, puts the ball back, and Square, or F, drops it onto her left foot; the directional pad, or the arrow keys, walk her; Create, or P, takes a photograph of her, path traced, and puts it away again. Held in, L3 or R3, a stick turns the camera about her instead, its foot holding where it was. On a keyboard, WASD place her left foot and IJKL her right, Q and U lift them, and the left and right Shift keys turn the camera by them. While a photograph is taken, the same controls float the camera instead, as `Camera.float` says, the bumpers, or + and -, zooming it.
+ * How the baller is played, with a pad first: the left stick places her left foot and the right stick her right, ahead and back, out and in; the triggers lift them; Triangle, or R, puts the ball back, and Square, or F, drops it onto her left foot; the directional pad, or the arrow keys, walk her; Create, or P, takes a photograph of her, path traced, and puts it away again; Options, or G, frames a portrait of her, from her waist to above her head, her eyes far away, the help hidden, and lets it go again; Circle, or H, frames her feet and the ball, from her knees down, the help hidden, and lets them go again; Cross, or B, frames her from behind, her head turned to her left, the help hidden, and lets it go again. Held in, L3 or R3, a stick turns the camera about her instead, its foot holding where it was. On a keyboard, WASD place her left foot and IJKL her right, Q and U lift them, and the left and right Shift keys turn the camera by them. While a photograph is taken, the same controls float the camera instead, as `Camera.float` says, the bumpers, or + and -, zooming it.
  */
 
 /** Her feet and the ball, as controls. */
@@ -23,6 +23,9 @@ export const bindings = {
   rightCamera: Controls.button({ pad: 'RightStick', key: 'ShiftRight' }),
   drop: Controls.button({ pad: 'West', key: 'KeyF' }),
   photograph: Controls.button({ pad: 'Select', key: 'KeyP' }),
+  portrait: Controls.button({ pad: 'Start', key: 'KeyG' }),
+  feet: Controls.button({ pad: 'East', key: 'KeyH' }),
+  back: Controls.button({ pad: 'South', key: 'KeyB' }),
   zoomIn: Controls.button({ pad: 'RightBumper', key: 'Equal' }),
   zoomOut: Controls.button({ pad: 'LeftBumper', key: 'Minus' }),
   walkAhead: Controls.button({ pad: 'Up', key: 'ArrowUp' }),
@@ -58,12 +61,26 @@ export const replaced = (controls: Read): boolean => controls.values.button('rep
 export const photographed = (controls: Read): boolean =>
   controls.values.button('photograph').pressed;
 
+/** Whether `controls` framed a portrait of her, or let it go: a press of G, or of the pad's Options button, once. */
+export const portraited = (controls: Read): boolean => controls.values.button('portrait').pressed;
+
+/** Whether `controls` framed her feet and the ball, or let them go: a press of H, or of the pad's Circle button, once. */
+export const feetFramed = (controls: Read): boolean => controls.values.button('feet').pressed;
+
+/** Whether `controls` framed her from behind, or let it go: a press of B, or of the pad's Cross button, once. */
+export const backFramed = (controls: Read): boolean => controls.values.button('back').pressed;
+
 /** Whether `controls` dropped the ball onto her foot: a press, once. */
 export const dropped = (controls: Read): boolean => controls.values.button('drop').pressed;
 
-/** Where `controls` send her walking: by the directional pad, or the arrow keys, ahead, back, and to either side. */
-export const walkOf = (controls: Read): Component.ValueOf<typeof Baller.Walk> => {
+/** Where `controls` send her walking, the camera turned `around` her as `Camera.Orbit` turns it: by the directional pad, or the arrow keys, ahead away from the camera, back toward it, and to either side of it, as the pitch runs, across to its right and ahead along it. */
+export const walkOf = (controls: Read, around: number): Component.ValueOf<typeof Baller.Walk> => {
   const held = (name: 'walkAhead' | 'walkBack' | 'walkLeft' | 'walkRight') =>
     controls.values.button(name).held ? 1 : 0;
-  return { x: held('walkRight') - held('walkLeft'), y: held('walkAhead') - held('walkBack') };
+  const ahead = held('walkAhead') - held('walkBack');
+  const right = held('walkRight') - held('walkLeft');
+  // The camera looks along (−sin, cos) of how far it is turned around her, its right along (−cos, −sin); the pitch's right runs along −x and ahead along +z.
+  const x = -ahead * Math.sin(around) - right * Math.cos(around);
+  const z = ahead * Math.cos(around) - right * Math.sin(around);
+  return { x: -x, y: z };
 };

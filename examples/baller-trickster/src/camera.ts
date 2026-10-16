@@ -1,3 +1,4 @@
+import * as Body from '#src/body.ts';
 import type * as BallerControls from '#src/controls.ts';
 
 /**
@@ -36,6 +37,81 @@ export const orbit = (controls: BallerControls.Read, before: Orbit, seconds: num
   return {
     around: before.around + x * TURN.around * seconds,
     up: Math.min(Math.max(before.up + y * TURN.up * seconds, LOWEST), HIGHEST),
+  };
+};
+
+/** A shot of her the camera frames: from `bottom` to `top`, heights in metres, at the place framed, through a lens `lens` wide, as Three's field of view up and down, in degrees, from before her turned `aside` toward her left, in radians, toward her right as it is less than none, level; and lit by the sun before her, turned `sunAside` toward her left and `sunUp` up from level, in radians, as a key light is set. */
+export interface Shot {
+  readonly bottom: number;
+  readonly top: number;
+  readonly lens: number;
+  readonly aside: number;
+  readonly sunAside: number;
+  readonly sunUp: number;
+}
+
+/** A portrait's long lens, 85 mm on a full frame, as Three's field of view up and down, in degrees. */
+const LONG_LENS = (2 * Math.atan(12 / 85) * 180) / Math.PI;
+
+/** A portrait of her: from the top of her waist to just above her head, from a little to her left of before her, as a three-quarter portrait is taken, and lit on her face from before her and a little to her left, as a portrait's key light is. */
+export const PORTRAIT: Shot = {
+  bottom: Body.bones['spine_01']?.at.y ?? 1,
+  top: (Body.bones['head']?.at.y ?? 1.5) + 0.22,
+  lens: LONG_LENS,
+  aside: (25 * Math.PI) / 180,
+  sunAside: (30 * Math.PI) / 180,
+  sunUp: (35 * Math.PI) / 180,
+};
+
+/** Her feet and the ball before them: from the grass, a little of it below, to above her knees, as far up as her shorts let it, from a little to her right of before her, and lit from before her and a little to her right, where the camera stands. */
+export const FEET: Shot = {
+  bottom: -0.03,
+  top: (Body.bones['calf_l']?.at.y ?? 0.5) + 0.09,
+  lens: LONG_LENS,
+  aside: (-25 * Math.PI) / 180,
+  sunAside: (-30 * Math.PI) / 180,
+  sunUp: (35 * Math.PI) / 180,
+};
+
+/** Her from behind, as her hair is shown: from the top of her waist to just above her head, straight behind her, and lit against the camera by the sun low before her, out of what the camera takes in, so it rims her hair. */
+export const BACK: Shot = {
+  bottom: PORTRAIT.bottom,
+  top: PORTRAIT.top,
+  lens: LONG_LENS,
+  aside: Math.PI,
+  sunAside: 0,
+  sunUp: (18 * Math.PI) / 180,
+};
+
+/** The camera floating where it frames `shot` of her about `at`, she facing `heading`, as `Baller.Heading` turns her: before her, turned as the shot is, level with the middle of what it frames, looking back at `at`, as far as its lens takes in from its bottom to its top there. */
+export const shotOf = (
+  shot: Shot,
+  at: { readonly x: number; readonly z: number },
+  heading: number,
+): Floating => {
+  const half = Math.tan(((shot.lens / 2) * Math.PI) / 180);
+  const away = (shot.top - shot.bottom) / 2 / half;
+  const from = heading + shot.aside;
+  return {
+    at: {
+      x: at.x + Math.sin(from) * away,
+      y: (shot.top + shot.bottom) / 2,
+      z: at.z + Math.cos(from) * away,
+    },
+    heading: from + Math.PI,
+    pitch: 0,
+    lens: shot.lens,
+  };
+};
+
+/** The way toward the sun that lights `shot` of her facing `heading`: before her, turned and raised as the shot's key light is; of length one. */
+export const sunOf = (shot: Shot, heading: number) => {
+  const from = heading + shot.sunAside;
+  const level = Math.cos(shot.sunUp);
+  return {
+    x: Math.sin(from) * level,
+    y: Math.sin(shot.sunUp),
+    z: Math.cos(from) * level,
   };
 };
 

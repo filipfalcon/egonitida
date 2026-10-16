@@ -60,6 +60,17 @@ const standIn = () => {
   const lines = new Three.LineSegments(geometry, new Three.LineBasicMaterial());
   lines.name = 'HairStrands';
   model.add(lines);
+  // Her eyes, lit from within as her model's makers made them.
+  const eyes = new Three.Mesh(
+    new Three.SphereGeometry(0.012),
+    new Three.MeshStandardMaterial({
+      name: 'Human.high-poly',
+      emissive: 0x333333,
+      emissiveMap: new Three.Texture(),
+    }),
+  );
+  eyes.name = 'high-poly';
+  model.add(eyes);
   return model;
 };
 
@@ -136,6 +147,29 @@ describe('the baller drawn', () => {
     }),
   );
 
+  it.effect(
+    'draws her eyes lit only by the light that falls on them, giving off none of their own',
+    () =>
+      Effect.gen(function* () {
+        const [joined, baller] = Baller.join(Baller.state);
+        const scene = yield* Scene.make(views.views, Option.some(baller), () => Camera.looking);
+
+        yield* scene.show(Game.stepLocal(Baller.game, joined, { tick: 1 }));
+
+        const eyes = Option.flatMap(scene.find(views.ballers, baller), (drawn) =>
+          Option.fromNullishOr(drawn.getObjectByName('high-poly')),
+        );
+        const glow = Option.flatMap(eyes, (found) =>
+          found instanceof Three.Mesh && found.material instanceof Three.MeshStandardMaterial
+            ? Option.some(
+                found.material.emissive.getHex() + (found.material.emissiveMap === null ? 0 : 1),
+              )
+            : Option.none(),
+        );
+        expect(glow).toEqual(Option.some(0));
+      }),
+  );
+
   it.effect('draws her hair after her guides as her client swings them', () =>
     Effect.gen(function* () {
       const [joined, baller] = Baller.join(Baller.state);
@@ -170,6 +204,25 @@ describe('the baller drawn', () => {
       expect(Option.map(ball, ({ position }) => position.z)).toEqual(
         Option.some(expect.closeTo(Baller.BALL_START.z, 9)),
       );
+    }),
+  );
+
+  it.effect('draws the ball under a clear coat, as a match ball’s polyurethane shines', () =>
+    Effect.gen(function* () {
+      const scene = yield* Scene.make(views.views, Option.none(), () => Camera.looking);
+
+      yield* scene.show(Baller.state);
+
+      const material = Option.map(
+        scene.find(BallerView.balls, Baller.ball),
+        (ball) => ball.material,
+      );
+      expect(Option.map(material, (coated) => coated.clearcoat)).toEqual(
+        Option.some(expect.closeTo(1, 9)),
+      );
+      expect(
+        Option.exists(material, (coated) => coated.clearcoatRoughness < coated.roughness),
+      ).toBe(true);
     }),
   );
 

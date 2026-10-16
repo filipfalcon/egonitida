@@ -1,8 +1,17 @@
-import { Hairing, Posing, Ragdolling, View } from '@egonitida/client';
-import { Ball, Chain, Strands } from '@egonitida/core';
-import { Effect } from 'effect';
+import {
+  ClearShading,
+  ClothShading,
+  Hairing,
+  Posing,
+  Ragdolling,
+  SkinShading,
+  View,
+} from '@egonitida/client';
+import { Ball, Chain, Quaternion, type State, Strands } from '@egonitida/core';
+import { Effect, Option } from 'effect';
 import { clone } from 'three/addons/utils/SkeletonUtils.js';
 import * as Three from 'three/webgpu';
+import * as Panels from '#src/ball.ts';
 import * as Baller from '#src/baller.ts';
 import * as Body from '#src/body.ts';
 import * as Camera from '#src/camera.ts';
@@ -22,6 +31,23 @@ const hair = Ragdolling.make({
 /** Her hair as cards, as her model has it, which her strands are drawn instead of: over her scalp, and down her ponytail. */
 const CARDS = ['HairCards', 'ponytail'];
 
+/** The material her model paints her skin with. */
+const SKIN = 'Human.body';
+
+/** The material her model paints her eyes with, under her corneas. */
+const EYES = 'Human.high-poly';
+
+/** The material her model's corneas are made of. */
+const CORNEA = 'EyeCornea';
+
+/** The materials her model paints her kit with, and the sheen of its polyester. */
+const KIT = ['KitJersey', 'KitShorts', 'KitSocks'];
+const KIT_SHEEN: ClothShading.Told = {
+  sheen: 0.2,
+  colour: 'Painted',
+  roughness: 0.5,
+};
+
 /** A baller as drawn: her model, how it is posed, how her ponytail is, and her hair as strands. */
 class Drawn extends Three.Group {
   readonly posed: Posing.Posed;
@@ -37,30 +63,49 @@ class Drawn extends Three.Group {
   }
 }
 
-/** A ball's look: white, as a ball under lights is. */
-const BALL_COLOUR = 0xf2f2f2;
+/** A ball as drawn: its sphere, and which ball it is, so it is drawn turned as that ball has spun. Its panels under a smooth clear coat, as a match ball's polyurethane shines over its print. */
+class DrawnBall extends Three.Mesh<Three.SphereGeometry, Three.MeshPhysicalNodeMaterial> {
+  readonly entity: State.Entity;
 
-/** Every ball, a sphere as round as a football, where it is, casting its shadow. */
+  constructor(entity: State.Entity, pictures: ReturnType<typeof Panels.picturesOf>) {
+    super(
+      new Three.SphereGeometry(Ball.football.radius, 64, 32),
+      new Three.MeshPhysicalNodeMaterial({
+        ...pictures,
+        roughness: 0.45,
+        clearcoat: 1,
+        clearcoatRoughness: 0.15,
+      }),
+    );
+    this.entity = entity;
+    this.castShadow = true;
+  }
+}
+
+/** Every ball, a classic football as round as one, its panels painted and stitched, where it is and turned as her client has spun it, not turned before it has, casting its shadow. */
 export const balls = View.each([Baller.Ball], {
-  acquire: () =>
+  acquire: (_held, _frame, entity) =>
     Effect.acquireRelease(
       Effect.sync(() => {
-        const ball = new Three.Mesh(
-          new Three.SphereGeometry(Ball.football.radius, 32, 16),
-          new Three.MeshStandardNodeMaterial({ color: BALL_COLOUR, roughness: 0.5 }),
-        );
-        ball.castShadow = true;
-        return ball;
+        const pictures = Panels.picturesOf(Panels.panels());
+        return { ball: new DrawnBall(entity, pictures), pictures };
       }),
-      (mesh) =>
+      ({ ball, pictures }) =>
         Effect.sync(() => {
-          mesh.geometry.dispose();
-          mesh.material.dispose();
+          ball.geometry.dispose();
+          ball.material.dispose();
+          pictures.map.dispose();
+          pictures.normalMap.dispose();
         }),
-    ),
-  draw: (mesh, held) => {
+    ).pipe(Effect.map(({ ball }) => ball)),
+  draw: (ball, held, frame) => {
     const { x, y, z } = held(Baller.Ball).at;
-    mesh.position.set(x, y, z);
+    const turn = Option.getOrElse(
+      frame.get(ball.entity, Baller.BallTurn),
+      () => Quaternion.identity,
+    );
+    ball.position.set(x, y, z);
+    ball.quaternion.set(turn.x, turn.y, turn.z, turn.w);
   },
 });
 
@@ -105,13 +150,28 @@ export const make = <E>(model: Effect.Effect<Three.Object3D, E>, strands = 1) =>
     acquire: () =>
       Effect.gen(function* () {
         const copy = clone(yield* model);
-        // Her body casts its shadow, and takes the shadows on it.
+        // Her body casts its shadow, and takes the shadows on it; and is drawn wherever she walks, as its bones, not its bounds as made, place it, which Three's culling would read where she was made.
         copy.traverse((part) => {
           if (part instanceof Three.Mesh) {
             part.castShadow = true;
             part.receiveShadow = true;
+            part.frustumCulled = false;
+          }
+          // Her eyes are lit only by what falls on them, as eyes are, so they keep the shade under her brows: her model's makers lit them from within.
+          if (
+            part instanceof Three.Mesh &&
+            part.material instanceof Three.MeshStandardMaterial &&
+            part.material.name === EYES
+          ) {
+            part.material.emissive.setScalar(0);
+            part.material.emissiveMap = null;
           }
         });
+        // Her skin scatters the light under it, as skin does; her kit's fibres catch light at a glance, as cloth does.
+        yield* SkinShading.fit(copy, (material) => material.name === SKIN);
+        yield* ClothShading.fit(copy, (material) => KIT.includes(material.name), KIT_SHEEN);
+        // Her corneas catch the sun, shining over her irises, as an eye does.
+        yield* ClearShading.fit(copy, (material) => material.name === CORNEA);
         return new Drawn(
           yield* Posing.fit(copy, Body.joints),
           yield* Ragdolling.fit(copy, hair),

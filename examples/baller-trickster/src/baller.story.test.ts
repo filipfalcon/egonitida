@@ -114,6 +114,85 @@ describe('a baller', () => {
   });
 });
 
+describe('her walking', () => {
+  it('turns to face where she is sent, at a turn’s pace', () => {
+    Story.story(
+      Baller.game,
+      standing,
+      // Sent to her right, along −x.
+      Story.demand('baller', Baller.Walk, { x: 1, y: 0 }),
+      Story.seconds(0.1),
+      Story.expect('baller', Baller.Heading, (heading) => {
+        expect(heading).toBeLessThan(0);
+        expect(heading).toBeGreaterThan(-Math.PI / 2 + 0.1);
+      }),
+      Story.seconds(1),
+      Story.expect('baller', Baller.Heading, (heading) =>
+        expect(heading).toBeCloseTo(-Math.PI / 2, 3),
+      ),
+    );
+  });
+
+  it('steps as she walks, one foot down while the other swings ahead, lifted, her feet taking turns', () => {
+    const lifted = { left: 0, right: 0, both: 0 };
+    const sliding: Array<number> = [];
+    const was: { left: Pose.Pose['at'] | undefined } = { left: undefined };
+    const ground = Body.standing.left.y;
+    const watched = Array.from({ length: 120 }, () => [
+      Story.step(),
+      Story.expect('baller', Baller.Aim, (aim: Component.ValueOf<typeof Baller.Aim>) => {
+        const left = aim.left.y - ground > 0.04;
+        const right = aim.right.y - ground > 0.04;
+        lifted.left += left ? 1 : 0;
+        lifted.right += right ? 1 : 0;
+        lifted.both += left && right ? 1 : 0;
+        if (was.left !== undefined && aim.left.y - ground < 0.005) {
+          sliding.push(Math.hypot(aim.left.x - was.left.x, aim.left.z - was.left.z) * 60);
+        }
+        was.left = aim.left;
+      }),
+    ]).flat();
+
+    Story.story(
+      Baller.game,
+      standing,
+      Story.demand('baller', Baller.Walk, { x: 0, y: 1 }),
+      Story.seconds(0.5),
+      ...watched,
+    );
+
+    expect(lifted.left).toBeGreaterThan(10);
+    expect(lifted.right).toBeGreaterThan(10);
+    expect(lifted.both).toBe(0);
+    // Down, a foot stays where it stands, as she walks on past it.
+    const mean = sliding.reduce((sum, speed) => sum + speed, 0) / Math.max(sliding.length, 1);
+    expect(sliding.length).toBeGreaterThan(30);
+    expect(mean).toBeLessThan(Baller.WALK_SPEED * 0.25);
+  });
+
+  it('puts the ball back before her the way she faces', () => {
+    const was = { spot: { x: 0, z: 0 } };
+    Story.story(
+      Baller.game,
+      standing,
+      Story.demand('baller', Baller.Walk, { x: 1, y: 0 }),
+      Story.seconds(1),
+      Story.demand('baller', Baller.Walk, Baller.still),
+      Story.seconds(0.5),
+      Story.act('baller', Baller.ReplacedBall, {}),
+      Story.step(),
+      Story.expect('baller', Baller.Spot, (spot) => {
+        was.spot = spot;
+      }),
+      Story.expect('ball', Baller.Ball, ({ at }) => {
+        // Facing −x, what is before her lies toward −x of where she stands.
+        expect(at.x).toBeCloseTo(was.spot.x - Baller.BALL_START.z, 2);
+        expect(at.z).toBeCloseTo(was.spot.z, 2);
+      }),
+    );
+  });
+});
+
 describe('her whole body', () => {
   /** Her pose with her left foot swung `ahead`, from −1 to 1, and lifted half way. */
   const swung = (ahead: number) => Baller.poseOf(Baller.targetOf(placing({ y: ahead, lift: 0.5 })));
@@ -201,8 +280,8 @@ describe('her ponytail', () => {
     const spot = Option.getOrThrow(State.get(joined, baller, Baller.Spot));
     const ball = Option.map(State.get(joined, Baller.ball, Baller.Ball), ({ at }) => at);
     const tied =
-      Pose.place(Body.bones, Body.joints, Baller.drawnPoseOf(aim, spot, ball))['ponytail_01']?.at ??
-      made('ponytail_01');
+      Pose.place(Body.bones, Body.joints, Baller.drawnPoseOf(aim, spot, 0, ball))['ponytail_01']
+        ?.at ?? made('ponytail_01');
 
     const points = Option.getOrThrow(swung(joined, 60));
 
@@ -255,7 +334,7 @@ describe('her hair', () => {
       groomed: Strands.carried(
         guides,
         Body.bones,
-        Baller.hairPlacing(Baller.drawnPoseOf(aim, spot, ball), hair.body),
+        Baller.hairPlacing(Baller.drawnPoseOf(aim, spot, 0, ball), hair.body),
       ),
     };
   };
@@ -289,6 +368,49 @@ describe('her hair', () => {
     expect(furthest).toBeLessThan(0.03);
   });
 
+  it('looks into the distance, a little up into the sky and aside, as the player asks, rather than at the ball', () => {
+    const far = Story.story(
+      Baller.game,
+      standing,
+      Story.demand('baller', Baller.Gaze, Baller.faraway),
+      Story.steps(2),
+    );
+    const kept = Option.getOrThrow(State.get(far.state, baller, Baller.Posture));
+    const eye = Pose.place(Body.bones, Body.joints, kept)['eye_l'];
+    const looking = Quaternion.rotate(eye?.turn ?? Quaternion.identity, Baller.LOOKING.forward);
+
+    // Up into the sky, and ahead of her, along +z, rather than down at the ball before her feet.
+    expect(looking.y).toBeGreaterThan(0.15);
+    expect(looking.z).toBeGreaterThan(0.5);
+  });
+
+  it('turns her head to look far off to her left, as far as her neck lets her, her face in profile from behind', () => {
+    /** Which way her face turns about the upright, posed as `pose` says: a quarter round from the line from her right eye to her left. */
+    const facing = (pose: Pose.Pose) => {
+      const placed = Pose.place(Body.bones, Body.joints, pose);
+      const left = placed['eye_l']?.at ?? Body.standing.left;
+      const right = placed['eye_r']?.at ?? Body.standing.right;
+      return Math.atan2(left.x - right.x, left.z - right.z);
+    };
+    const posed = (gazing: typeof Baller.onBall) =>
+      Option.getOrThrow(
+        State.get(
+          Story.story(
+            Baller.game,
+            standing,
+            Story.demand('baller', Baller.Gaze, gazing),
+            Story.steps(2),
+          ).state,
+          baller,
+          Baller.Posture,
+        ),
+      );
+    const ahead = posed({ _tag: 'Faraway', up: 0.1, aside: 0 });
+
+    // Facing +z, her left lies along +x: her face turned most of a quarter round toward it, as far as a neck turns.
+    expect(facing(posed(Baller.overHerLeft)) - facing(ahead)).toBeGreaterThan((65 * Math.PI) / 180);
+  });
+
   it('keeps her body as her client draws it after every step, posed as she stands and looking at the ball', () => {
     const now = stepped(joined, 1);
     const aim = Option.getOrThrow(State.get(now, baller, Baller.Aim));
@@ -296,7 +418,7 @@ describe('her hair', () => {
     const ball = Option.map(State.get(now, Baller.ball, Baller.Ball), ({ at }) => at);
     const kept = Option.getOrThrow(State.get(now, baller, Baller.Posture));
     const drawnHead = Pose.place(Body.bones, Body.joints, kept)['head']?.at;
-    const lookingHead = Pose.place(Body.bones, Body.joints, Baller.drawnPoseOf(aim, spot, ball))[
+    const lookingHead = Pose.place(Body.bones, Body.joints, Baller.drawnPoseOf(aim, spot, 0, ball))[
       'head'
     ]?.at;
 
@@ -307,7 +429,7 @@ describe('her hair', () => {
     const aim = Option.getOrThrow(State.get(joined, baller, Baller.Aim));
     const spot = Option.getOrThrow(State.get(joined, baller, Baller.Spot));
     const ball = Option.map(State.get(joined, Baller.ball, Baller.Ball), ({ at }) => at);
-    const looking = Baller.drawnPoseOf(aim, spot, ball);
+    const looking = Baller.drawnPoseOf(aim, spot, 0, ball);
     const head = (pose: Pose.Pose) => Pose.place(Body.bones, Body.joints, pose)['head']?.turn;
 
     // The ball lies before her feet: she looks down at it, her head turned from how her step poses it.
@@ -494,5 +616,33 @@ describe('walking and juggling', () => {
 
     expect(off.y).toBeGreaterThan(0);
     expect(Math.hypot(off.x, off.z)).toBeLessThan(off.y * 0.1);
+  });
+});
+
+describe('the ball as her client draws it', () => {
+  it('turns as it spins, about the way it spins, as far as it has spun', () => {
+    const resting = Option.getOrThrow(State.get(joined, Baller.ball, Baller.Ball));
+    const draft = State.draft(joined);
+    State.write(draft, Baller.ball, Baller.Ball, { ...resting, spin: { x: 0, y: Math.PI, z: 0 } });
+    // Only her client's own steps, which turn the ball as it spins, its spin kept.
+    let now = State.finish(draft);
+    for (let tick = 1; tick <= Baller.game.stepRate; tick++) {
+      now = Game.stepLocal(Baller.game, now, { tick });
+    }
+
+    const turn = Option.getOrThrow(State.get(now, Baller.ball, Baller.BallTurn));
+    // Half a turn about straight up, either way the quaternion says it.
+    const halfTurn = Quaternion.about({ x: 0, y: 1, z: 0 }, Math.PI);
+    expect(Math.abs(Quaternion.dot(turn, halfTurn))).toBeCloseTo(1, 4);
+  });
+
+  it('stays as it is, turned as it was, while it does not spin', () => {
+    let now = joined;
+    for (let tick = 1; tick <= 30; tick++) {
+      now = Game.stepLocal(Baller.game, now, { tick });
+    }
+
+    const turn = Option.getOrThrow(State.get(now, Baller.ball, Baller.BallTurn));
+    expect(Math.abs(Quaternion.dot(turn, Quaternion.identity))).toBeCloseTo(1, 6);
   });
 });

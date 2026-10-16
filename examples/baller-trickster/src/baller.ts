@@ -19,7 +19,7 @@ import { Option, Schema } from 'effect';
 import * as Body from '#src/body.ts';
 
 /**
- * The seventh example: a baller doing tricks with a ball, her legs worked by the player, one stick each. A stick places its foot, ahead and back, out and in, and a trigger lifts it; her hip, knee, and ankle turn as a leg turns to put it there, never further than a leg turns, and the rest of her goes with it: her trunk turning against the swinging leg, her arms swinging against it, her shoulders following her arms, and her weight over the foot she stands on. The state holds only where her feet are headed, as they go toward where the sticks place them at a foot's pace: her pose is worked out from that, by reaching, in the step as in the view, so a touch of the ball is the simulation's to decide. Whatever part of her boot or leg touches the ball strikes it, as fast as that part moves and gripping it as that part grips, and the ball flies, spins, bounces, and rolls; the player puts it back before her at a press, or drops it onto her foot to juggle; and she walks where the player sends her. Her hair swings as only her client sees it: her ponytail as a chain, and the guides her hair is drawn after, tied to her head and down her ponytail, kept out of her head, neck, back, and shoulders.
+ * The seventh example: a baller doing tricks with a ball, her legs worked by the player, one stick each. A stick places its foot, ahead and back, out and in, and a trigger lifts it; her hip, knee, and ankle turn as a leg turns to put it there, never further than a leg turns, and the rest of her goes with it: her trunk turning against the swinging leg, her arms swinging against it, her shoulders following her arms, and her weight over the foot she stands on. The state holds only where her feet are headed, as they go toward where the sticks place them at a foot's pace: her pose is worked out from that, by reaching, in the step as in the view, so a touch of the ball is the simulation's to decide. Whatever part of her boot or leg touches the ball strikes it, as fast as that part moves and gripping it as that part grips, and the ball flies, spins, bounces, and rolls; the player puts it back before her at a press, or drops it onto her foot to juggle; and she walks where the player sends her, turning to face where she goes and stepping as she walks, one foot down while the other swings ahead. Her hair swings as only her client sees it: her ponytail as a chain, and the guides her hair is drawn after, tied to her head and down her ponytail, kept out of her head, neck, back, and shoulders.
  */
 
 /** How far a stick places its foot from where it stands: ahead or back, and out or in, at a full tilt, and how high a trigger lifts it, in metres. */
@@ -33,6 +33,21 @@ export const FOOT_EASE = 0.06;
 
 /** How fast she walks, at a full press, in metres a second. */
 export const WALK_SPEED = 1.5;
+
+/** How fast she turns to face where she walks, in radians a second: half round in about half a second. */
+export const TURN_SPEED = 6;
+
+/** How far she walks in a stride, her left foot's step and her right's, in metres. */
+export const STRIDE = 1.3;
+
+/** How much of a stride a foot is down, standing, while the other swings: the rest it swings ahead, lifted. */
+export const STANCE = 0.6;
+
+/** How high a swinging foot is lifted at most, in metres. */
+export const STEP_LIFT = 0.08;
+
+/** How long her steps take to grow from standing to a full stride as she sets off, or to settle back as she stops, in seconds. */
+export const STEP_EASE = 0.3;
 
 /** Where each foot stands as she stands still, its ankle over the ground. */
 export const STANDING = Body.standing;
@@ -91,8 +106,49 @@ export const Walk = Component.make('Walk', Schema.Struct({ x: Schema.Finite, y: 
   network: 'predicted',
 });
 
+/** What the player demands of her eyes: on the ball, or far away, as far up into the sky and aside from ahead of her as the angles say, in radians, aside toward her left as it grows. */
+export const Gaze = Component.make(
+  'Gaze',
+  Schema.Union([
+    Schema.TaggedStruct('OnBall', {}),
+    Schema.TaggedStruct('Faraway', { up: Schema.Finite, aside: Schema.Finite }),
+  ]),
+  { owner: 'demand', network: 'predicted' },
+);
+
+/** Her eyes on the ball. */
+export const onBall: Component.ValueOf<typeof Gaze> = { _tag: 'OnBall' };
+
+/** Her eyes far away, a little up into the sky and aside to her right, as for a portrait taken from her left. */
+export const faraway: Component.ValueOf<typeof Gaze> = { _tag: 'Faraway', up: 0.3, aside: -0.35 };
+
+/** Her eyes far off to her left, a little up, as far round as her neck turns her head, so her face and her hair are seen in profile from behind her. */
+export const overHerLeft: Component.ValueOf<typeof Gaze> = { _tag: 'Faraway', up: 0.1, aside: 1.9 };
+
+/** How far away she looks when she looks far away, in metres. */
+const FARAWAY = 50;
+
+/** How high her eyes are as she stands, in metres, which she looks from. */
+const EYES = (() => {
+  const eye = Body.bones['eye_l'];
+  return eye === undefined ? 1.6 : eye.at.y;
+})();
+
 /** Where she stands on the ground, in metres: she walks from here, her feet are placed from here, and her pose stands here. */
 export const Spot = Component.make('Spot', Ground, { owner: 'simulation', network: 'server' });
+
+/** The way she faces, in radians about the upright: none ahead along the pitch, along +z, growing toward her left, toward +x. She turns to face where she walks, at a turn's pace. */
+export const Heading = Component.make('Heading', Schema.Finite, {
+  owner: 'simulation',
+  network: 'server',
+});
+
+/** How far she is through her stride, in strides walked, her left foot's step first, and how far her steps have grown toward a full stride, from standing, none, to walking, a whole. */
+export const Gait = Component.make(
+  'Gait',
+  Schema.Struct({ stride: Schema.Finite, grown: Schema.Finite }),
+  { owner: 'simulation', network: 'server' },
+);
 
 /** Where each of her feet is headed now, its ankle, in metres: going toward where the sticks place it, at a foot's pace. Her pose is worked out from it. */
 export const Aim = Component.make('Aim', Schema.Struct({ left: Point, right: Point }), {
@@ -143,6 +199,13 @@ export const Hair = Component.make(
   { owner: 'simulation', network: 'local' },
 );
 
+/** How the ball is turned as her client draws it: as far as it has spun since her client first drew it, about the ways it spun. Only the client draws its panels turning, so it is its alone, stepped after every step, never sent; and turned between two steps the short way round. */
+export const BallTurn = Component.make(
+  'BallTurn',
+  Quaternion.Quaternion.annotate({ interpolate: 'turn' }),
+  { owner: 'simulation', network: 'local' },
+);
+
 /** Her whole body as her client draws it, as `drawnPoseOf` poses it after every step: worked out once a step, where her hair is swung from it too, and drawn as the last step left it, never worked out again between two. */
 export const Posture = Component.make('Posture', Pose.Pose.annotate({ interpolate: 'previous' }), {
   owner: 'simulation',
@@ -172,25 +235,58 @@ const placed = (standing: Pose.Pose['at'], placing: Placing) => ({
   z: standing.z + placing.y * REACH.ahead,
 });
 
-/** `point` moved to where she stands, `spot`. */
-const from = (spot: typeof Ground.Type, point: Pose.Pose['at']) => ({
-  x: point.x + spot.x,
-  y: point.y,
-  z: point.z + spot.z,
-});
+/** `point` turned about the upright by `heading`, as she turns to face it: what lies ahead of her, along +z, turned toward +x as it grows. */
+const turned = (point: Pose.Pose['at'], heading: number) => {
+  const cos = Maths.cos(heading);
+  const sin = Maths.sin(heading);
+  return { x: point.x * cos + point.z * sin, y: point.y, z: point.z * cos - point.x * sin };
+};
 
-/** Where `feet` place her feet, standing at `spot`, the origin unless given. */
+/** `point`, as she faces it, turned by `heading` and moved to where she stands, `spot`. */
+const from = (spot: typeof Ground.Type, point: Pose.Pose['at'], heading = 0) => {
+  const facing = turned(point, heading);
+  return { x: facing.x + spot.x, y: facing.y, z: facing.z + spot.z };
+};
+
+/** She stands still, her steps not yet begun. */
+export const standingStill: Component.ValueOf<typeof Gait> = { stride: 0, grown: 0 };
+
+/** How far ahead of where it stands a foot `through` its stride is, and how high it is lifted, as she walks: down, it goes back as she walks on past it, from half a stance's walk ahead to half behind, so it stays where it is on the ground; swinging, it comes ahead again, lifted, easing out and in; as far as her steps have `grown`. */
+const stepOf = (through: number, grown: number) => {
+  const reach = STRIDE * STANCE;
+  const into = through - Math.floor(through);
+  if (into < STANCE) {
+    return { ahead: (reach / 2 - (reach * into) / STANCE) * grown, lift: 0 };
+  }
+  const swung = (into - STANCE) / (1 - STANCE);
+  const eased = swung * swung * (3 - 2 * swung);
+  return {
+    ahead: (-reach / 2 + reach * eased) * grown,
+    lift: STEP_LIFT * Maths.sin(Math.PI * swung) * grown,
+  };
+};
+
+/** Where `feet` place her feet, standing at `spot`, the origin unless given, facing `heading`, ahead unless given, and stepping as her `gait` says, standing still unless given: her left foot through its stride as far as she is, her right half a stride on. */
 export const targetOf = (
   feet: Component.ValueOf<typeof Feet>,
   spot: typeof Ground.Type = { x: 0, z: 0 },
-): Component.ValueOf<typeof Aim> => ({
-  left: from(spot, placed(STANDING.left, feet.left)),
-  right: from(spot, placed(STANDING.right, feet.right)),
-});
+  heading = 0,
+  gait: Component.ValueOf<typeof Gait> = standingStill,
+): Component.ValueOf<typeof Aim> => {
+  const stepped = (standing: Pose.Pose['at'], placing: Placing, through: number) => {
+    const at = placed(standing, placing);
+    const step = stepOf(through, gait.grown);
+    return from(spot, { x: at.x, y: at.y + step.lift, z: at.z + step.ahead }, heading);
+  };
+  return {
+    left: stepped(STANDING.left, feet.left, gait.stride),
+    right: stepped(STANDING.right, feet.right, gait.stride + 0.5),
+  };
+};
 
-/** Where her feet stand still, standing at `spot`. */
-export const standingAt = (spot: typeof Ground.Type): Component.ValueOf<typeof Aim> =>
-  targetOf(idle, spot);
+/** Where her feet stand still, standing at `spot`, facing `heading`, ahead unless given. */
+export const standingAt = (spot: typeof Ground.Type, heading = 0): Component.ValueOf<typeof Aim> =>
+  targetOf(idle, spot, heading);
 
 /** `from` gone toward `to`, `by` at most, stopping on it. */
 const toward = (from: Pose.Pose['at'], to: Pose.Pose['at'], by: number) => {
@@ -269,24 +365,39 @@ const between = (a: Pose.Pose['at'], b: Pose.Pose['at'], t: number) => ({
 export const poseOf = (
   where: Component.ValueOf<typeof Aim>,
   spot: typeof Ground.Type = { x: 0, z: 0 },
+  heading = 0,
 ): Pose.Pose => {
   const known = posed.get(where);
-  if (known !== undefined && known.x === spot.x && known.z === spot.z) {
+  if (
+    known !== undefined &&
+    known.x === spot.x &&
+    known.z === spot.z &&
+    known.heading === heading
+  ) {
     return known.pose;
   }
-  const atOrigin = posedAt({
-    left: from({ x: -spot.x, z: -spot.z }, where.left),
-    right: from({ x: -spot.x, z: -spot.z }, where.right),
-  });
-  const pose = { ...atOrigin, at: from(spot, atOrigin.at) };
-  posed.set(where, { x: spot.x, z: spot.z, pose });
+  // Worked out as she faces ahead at the origin, then turned to face where she does, and moved to where she stands.
+  const ahead = (point: Pose.Pose['at']) =>
+    turned({ x: point.x - spot.x, y: point.y, z: point.z - spot.z }, -heading);
+  const atOrigin = posedAt({ left: ahead(where.left), right: ahead(where.right) });
+  const pose = {
+    ...atOrigin,
+    at: from(spot, atOrigin.at, heading),
+    turn: Quaternion.multiply(Quaternion.about({ x: 0, y: 1, z: 0 }, heading), atOrigin.turn),
+  };
+  posed.set(where, { x: spot.x, z: spot.z, heading, pose });
   return pose;
 };
 
-/** The pose last worked out for each aim her feet were headed by, and where she stood for it: a pose is worked out from those alone, so her step, her client, and her drawing, posing her by the same aim, work it out once between them. */
+/** The pose last worked out for each aim her feet were headed by, and where she stood and faced for it: a pose is worked out from those alone, so her step, her client, and her drawing, posing her by the same aim, work it out once between them. */
 const posed = new WeakMap<
   Component.ValueOf<typeof Aim>,
-  { readonly x: number; readonly z: number; readonly pose: Pose.Pose }
+  {
+    readonly x: number;
+    readonly z: number;
+    readonly heading: number;
+    readonly pose: Pose.Pose;
+  }
 >();
 
 /** Her whole body posed as `poseOf` poses it, standing at the origin, her feet headed where `aim` says from there. */
@@ -398,6 +509,14 @@ const posedAt = (aim: Component.ValueOf<typeof Aim>): Pose.Pose => {
 
 // RULES
 
+/** The way she who acted faces: as she turned, or ahead. */
+const headingOf = (
+  context: {
+    readonly get: (entity: State.Entity, component: typeof Heading) => Option.Option<number>;
+  },
+  player: State.Entity,
+) => Option.getOrElse(context.get(player, Heading), () => 0);
+
 /** Where she who acted stands: where she was placed, or the origin. */
 const spotOf = (
   context: {
@@ -409,31 +528,34 @@ const spotOf = (
   player: State.Entity,
 ) => Option.getOrElse(context.get(player, Spot), () => ({ x: 0, z: 0 }));
 
-/** A ball put back is put at rest before her who put it back, at this tick, which the step puts there. */
+/** A ball put back is put at rest before her who put it back, the way she faces, at this tick, which the step puts there. */
 const replaceBall = Rule.on(ReplacedBall, {
-  reads: [Spot],
+  reads: [Spot, Heading],
   writes: [Kickoff],
   emits: [],
   run: (context, { player }) => {
-    const at = from(spotOf(context, player), BALL_START);
+    const at = from(spotOf(context, player), BALL_START, headingOf(context, player));
     for (const [ball] of context.query(Kickoff)) {
       context.set(ball, Kickoff, { _tag: 'Put', tick: context.time.tick, at });
     }
   },
 });
 
-/** A ball dropped is put ahead of the left instep of her who dropped it, where a stick held half ahead puts her foot, at this tick, which the step lets fall from there. */
+/** A ball dropped is put ahead of the left instep of her who dropped it, the way she faces, where a stick held half ahead puts her foot, at this tick, which the step lets fall from there. */
 const dropBall = Rule.on(DroppedBall, {
-  reads: [Spot],
+  reads: [Spot, Heading],
   writes: [Kickoff],
   emits: [],
   run: (context, { player }) => {
-    const over = from(spotOf(context, player), INSTEP);
-    const at = {
-      x: over.x,
-      y: over.y + Flight.football.radius + DROP_HEIGHT,
-      z: over.z + DROP_AHEAD,
-    };
+    const at = from(
+      spotOf(context, player),
+      {
+        x: INSTEP.x,
+        y: INSTEP.y + Flight.football.radius + DROP_HEIGHT,
+        z: INSTEP.z + DROP_AHEAD,
+      },
+      headingOf(context, player),
+    );
     for (const [ball] of context.query(Kickoff)) {
       context.set(ball, Kickoff, { _tag: 'Put', tick: context.time.tick, at });
     }
@@ -442,32 +564,51 @@ const dropBall = Rule.on(DroppedBall, {
 
 // SYSTEMS
 
+/** The way `to` lies from `from`, turned the short way round, from −π to π. */
+const turnBetween = (from: number, to: number) =>
+  Maths.atan2(Maths.sin(to - from), Maths.cos(to - from));
+
 /**
- * She walks where she is sent, at a walk's pace; her feet go toward where the sticks place them from where she stands, at a foot's pace; a ball put somewhere this tick is put there, still; whatever part of her touches the ball, swept from her pose before to her pose now, strikes it, as fast as that part moves and gripping it as that part grips; and the ball flies on.
+ * She walks where she is sent, at a walk's pace, turning to face where she walks at a turn's pace, and stepping as she goes, her steps growing as she sets off and settling as she stops; her feet go toward where the sticks place them from where she stands, the way she faces, and where her steps put them, at a foot's pace; a ball put somewhere this tick is put there, still; whatever part of her touches the ball, swept from her pose before to her pose now, strikes it, as fast as that part moves and gripping it as that part grips; and the ball flies on.
  */
 const play = System.make({
   name: 'play',
   reads: [Feet, Walk, Kickoff],
-  writes: [Spot, Aim, Ball],
+  writes: [Spot, Aim, Ball, Heading, Gait],
   emits: [],
   run: (context) => {
     const seconds = context.time.secondsPerStep;
-    const moved = context.query(Feet, Walk, Spot, Aim).map(([baller, feet, walk, spot, aim]) => {
-      // No faster for a press of two ways at once.
-      const pressed = Math.max(Maths.hypot(walk.x, walk.y), 1);
-      const walked = {
-        x: spot.x - (walk.x / pressed) * WALK_SPEED * seconds,
-        z: spot.z + (walk.y / pressed) * WALK_SPEED * seconds,
-      };
-      const target = targetOf(feet, walked);
-      const now = {
-        left: eased(aim.left, target.left, seconds),
-        right: eased(aim.right, target.right, seconds),
-      };
-      context.set(baller, Spot, walked);
-      context.set(baller, Aim, now);
-      return { before: poseOf(aim, spot), now: poseOf(now, walked) };
-    });
+    const moved = context
+      .query(Feet, Walk, Spot, Aim, Heading, Gait)
+      .map(([baller, feet, walk, spot, aim, heading, gait]) => {
+        // No faster for a press of two ways at once.
+        const pressed = Math.max(Maths.hypot(walk.x, walk.y), 1);
+        const way = { x: -walk.x / pressed, z: walk.y / pressed };
+        const pace = Maths.hypot(way.x, way.z);
+        const walked = {
+          x: spot.x + way.x * WALK_SPEED * seconds,
+          z: spot.z + way.z * WALK_SPEED * seconds,
+        };
+        // Turning to face where she walks, the short way round, no faster than she turns.
+        const left = pace > 0 ? turnBetween(heading, Maths.atan2(way.x, way.z)) : 0;
+        const turn = Math.min(Math.max(left, -TURN_SPEED * seconds), TURN_SPEED * seconds);
+        const facing = heading + turn;
+        // Her steps through as far as she walked, growing as she walks and settling as she stands.
+        const stepping = {
+          stride: gait.stride + (pace * WALK_SPEED * seconds) / STRIDE,
+          grown: Math.min(Math.max(gait.grown + ((pace > 0 ? 1 : -1) * seconds) / STEP_EASE, 0), 1),
+        };
+        const target = targetOf(feet, walked, facing, stepping);
+        const now = {
+          left: eased(aim.left, target.left, seconds),
+          right: eased(aim.right, target.right, seconds),
+        };
+        context.set(baller, Spot, walked);
+        context.set(baller, Heading, facing);
+        context.set(baller, Gait, stepping);
+        context.set(baller, Aim, now);
+        return { before: poseOf(aim, spot, heading), now: poseOf(now, walked, facing) };
+      });
     for (const [ball, kickoff, flown] of context.query(Kickoff, Ball)) {
       const flying =
         kickoff._tag === 'Put' && kickoff.tick === context.time.tick
@@ -518,9 +659,10 @@ export const LOOKING = {
 export const drawnPoseOf = (
   where: Component.ValueOf<typeof Aim>,
   spot: typeof Ground.Type,
+  heading: number,
   ball: Option.Option<Pose.Pose['at']>,
 ): Pose.Pose => {
-  const pose = poseOf(where, spot);
+  const pose = poseOf(where, spot, heading);
   if (Option.isNone(ball)) {
     return pose;
   }
@@ -549,18 +691,43 @@ export const hairPlacing = (pose: Pose.Pose, ponytailBody: Chain.Body): Pose.Pla
   return (name) => swung(name) ?? posed(name);
 };
 
-/** Her body is posed as she is drawn, looking at the ball, and kept for her drawing; and her hair swings from it: her ponytail from her hair tie, tied to it where it was made, the rest trailing as she moves; and her hair's guides, tied where her head and her ponytail hold them, kept out of her head, neck, back, and shoulders. */
+/** Where `gaze` turns her eyes, standing at `spot` and facing `heading`, the ball at `ball`: on the ball, if there is one, or far away, ahead of her, as far up and aside as it says. */
+export const lookingAt = (
+  gaze: Component.ValueOf<typeof Gaze>,
+  spot: typeof Ground.Type,
+  heading: number,
+  ball: Option.Option<Pose.Pose['at']>,
+): Option.Option<Pose.Pose['at']> => {
+  if (gaze._tag === 'OnBall') {
+    return ball;
+  }
+  const level = Maths.cos(gaze.up) * FARAWAY;
+  return Option.some(
+    from(
+      spot,
+      {
+        x: Maths.sin(gaze.aside) * level,
+        y: EYES + Maths.sin(gaze.up) * FARAWAY,
+        z: Maths.cos(gaze.aside) * level,
+      },
+      heading,
+    ),
+  );
+};
+
+/** Her body is posed as she is drawn, looking where her gaze turns her eyes, at the ball unless sent far away, and kept for her drawing; and her hair swings from it: her ponytail from her hair tie, tied to it where it was made, the rest trailing as she moves; and her hair's guides, tied where her head and her ponytail hold them, kept out of her head, neck, back, and shoulders. */
 const swingHair = System.make({
   name: 'swingHair',
-  reads: [Aim, Spot, Ball],
+  reads: [Aim, Spot, Heading, Ball, Gaze],
   writes: [Hair, Posture],
   emits: [],
   run: (context) => {
     const seconds = context.time.secondsPerStep;
     const [first] = context.query(Ball);
     const ball = Option.map(Option.fromNullishOr(first), ([, flying]) => flying.at);
-    for (const [baller, aim, spot] of context.query(Aim, Spot)) {
-      const looking = drawnPoseOf(aim, spot, ball);
+    for (const [baller, aim, spot, heading] of context.query(Aim, Spot, Heading)) {
+      const gaze = Option.getOrElse(context.get(baller, Gaze), () => onBall);
+      const looking = drawnPoseOf(aim, spot, heading, lookingAt(gaze, spot, heading, ball));
       context.set(baller, Posture, looking);
       const posed = Pose.placer(Body.bones, Body.joints, looking);
       const tie = Option.getOrUndefined(Option.map(ponytail.from, posed));
@@ -591,17 +758,43 @@ const swingHair = System.make({
   },
 });
 
+/** `turn` turned on as the ball spins at `spin`, radians a second about its axis, for `seconds`. */
+export const turnedBy = (
+  turn: Quaternion.Quaternion,
+  spin: Pose.Pose['at'],
+  seconds: number,
+): Quaternion.Quaternion => {
+  const rate = Maths.hypot(spin.x, spin.y, spin.z);
+  return rate === 0
+    ? turn
+    : Quaternion.normalize(Quaternion.multiply(Quaternion.about(spin, rate * seconds), turn));
+};
+
+/** The ball turned as it spins, as her client draws it, from no turn at all. */
+const turnBall = System.make({
+  name: 'turnBall',
+  reads: [Ball],
+  writes: [BallTurn],
+  emits: [],
+  run: (context) => {
+    for (const [ball, flying] of context.query(Ball)) {
+      const was = Option.getOrElse(context.get(ball, BallTurn), () => Quaternion.identity);
+      context.set(ball, BallTurn, turnedBy(was, flying.spin, context.time.secondsPerStep));
+    }
+  },
+});
+
 // DOMAIN
 
 export const domain = Domain.make({
   name: 'Baller',
   requires: [],
-  components: [Feet, Walk, Spot, Aim, Ball, Kickoff, Hair, Posture],
+  components: [Feet, Walk, Gaze, Spot, Heading, Gait, Aim, Ball, Kickoff, Hair, Posture, BallTurn],
   actions: [ReplacedBall, DroppedBall],
   events: [],
   systems: [play],
   rules: [replaceBall, dropBall],
-  localSystems: [swingHair],
+  localSystems: [swingHair, turnBall],
 });
 
 export const game = Game.make({ stepRate: 60, domains: [domain] });
@@ -620,6 +813,9 @@ export const join = (joined: State.State) =>
   State.spawn(joined, [
     Feet.of(idle),
     Walk.of(still),
+    Gaze.of(onBall),
     Spot.of({ x: 0, z: 0 }),
+    Heading.of(0),
+    Gait.of(standingStill),
     Aim.of(standingAt({ x: 0, z: 0 })),
   ]);
