@@ -2,6 +2,9 @@ import { Option } from 'effect';
 import * as Three from 'three/webgpu';
 import * as Bvh from '#src/Bvh.ts';
 import * as Hairing from '#src/Hairing.ts';
+import type * as Clearcoat from '#src/Clearcoat.ts';
+import type * as Sheen from '#src/Sheen.ts';
+import * as SkinShading from '#src/SkinShading.ts';
 
 /**
  * A scene as rays are traced through it, in two levels, as ray-tracing hardware holds one: each shape's triangles in a hierarchy of its own, built once and kept while the shape stays as it is, and a hierarchy over the placed shapes, built anew each frame from where they stand now, so what moves costs only the small one. Everything lies flat in arrays of four numbers at a time, as a shader reads them, each hierarchy threaded for a walk with no stack, and `trace` walks them here just as the shader does, so what the shader finds can be told against it.
@@ -10,13 +13,19 @@ import * as Hairing from '#src/Hairing.ts';
 /** How many numbers each triangle, or each link of a strand, takes: a triangle's three corners, four numbers each, the fourth nothing; a link's start, four numbers, the fourth a whole, which tells it from a triangle; its end, four numbers, the fourth how far about the line between them it reaches; and four more of nothing. */
 export const TRIANGLE = 12;
 
-/** How many numbers each placed shape takes: the three rows of what turns the scene into its own space, its colour and its hierarchy's root, the light it gives off and whether it casts a shadow, 1 or 0; what it is made of, a surface 0, hair 1, or matte 2, how rough it is, how metal a surface is or how rough hair is about itself, and how it bends light; and, for hair, how much light it takes in, red, green, and blue, and how far its cuticle tilts, or, for a surface or something matte, whether a picture paints it, 1 or 0, and which of the scene's pictures; and, for a surface, whether a finish paints how rough it is, 1, how metal, 2, both, 3, or neither, 0, and which of the scene's finishes; and, for a surface or something matte, whether a relief tilts it, 1 or 0, which of the scene's finishes it is, and how far it tilts it across and down its picture; and whether a picture paints the light it gives off, 1 or 0, which of the scene's pictures, and two numbers of nothing. */
-export const PLACED = 36;
+/** How many numbers each placed shape takes: the three rows of what turns the scene into its own space, its colour and its hierarchy's root, the light it gives off and whether it casts a shadow, 1 or 0; what it is made of, a surface 0, hair 1, matte 2, skin 3, or clear 4, how rough it is, how metal a surface is or how rough hair is about itself, and how it bends light, or for skin how far red and green go under it; and, for hair, how much light it takes in, red, green, and blue, and how far its cuticle tilts, or, for a surface or something matte, whether a picture paints it, 1 or 0, and which of the scene's pictures; and, for a surface, whether a finish paints how rough it is, 1, how metal, 2, both, 3, or neither, 0, and which of the scene's finishes; and, for a surface or something matte, whether a relief tilts it, 1 or 0, which of the scene's finishes it is, and how far it tilts it across and down its picture; and whether a picture paints the light it gives off, 1 or 0, which of the scene's pictures, how far blue goes under skin, and a number of nothing; and the sheen over it, as `Sheen` has it, its colour, nothing where it has none, and how rough it is; and the clear coat over it, as `Clearcoat` has it, how much, none where it has none, and how rough; whether its sheen is tinted as it is painted, 1 or 0; and how its picture cuts it away, as `Cut` has it: the least its picture's alpha must be for it to be there where it is masked, minus its opacity where it is blended, and nothing where it is never cut. */
+export const PLACED = 44;
 
-/** What a placed shape is made of, as light meets it: a surface, as rough and as metal as it is, from nothing to a whole, shining as Three's standard material does; matte, with no shine at all, as Lambert has it; or hair, taking light in as `absorption` says for every strand's width it goes through, as rough along it and about it as it is, its cuticle tilted as far as `tilt` says, in radians, bending light as `ior` says. */
+/** What a placed shape is made of, as light meets it: a surface, as rough and as metal as it is, from nothing to a whole, shining as Three's standard material does; matte, with no shine at all, as Lambert has it; clear, as a cornea or a pane is, shining as a surface not metal does, as rough as it is, and letting the rest through, as much as its colour, which for what is see-through is how see-through it is, its bending of light as `ior` says; skin, shining as a surface not metal does and letting in the rest, which goes on under it as far as `radius` says, red, green, and blue, as `Subsurface` walks it; or hair, taking light in as `absorption` says for every strand's width it goes through, as rough along it and about it as it is, its cuticle tilted as far as `tilt` says, in radians, bending light as `ior` says. */
 export type Material =
   | { readonly _tag: 'Surface'; readonly roughness: number; readonly metalness: number }
   | { readonly _tag: 'Matte' }
+  | { readonly _tag: 'Clear'; readonly roughness: number; readonly ior: number }
+  | {
+      readonly _tag: 'Skin';
+      readonly roughness: number;
+      readonly radius: readonly [number, number, number];
+    }
   | {
       readonly _tag: 'Hair';
       readonly absorption: readonly [number, number, number];
@@ -117,8 +126,29 @@ export interface Placed {
   readonly finish?: Finish;
   readonly relief?: Relief;
   readonly glow?: number;
+  readonly sheen?: Sheen.Layer;
+  /** Whether its sheen is tinted as it is painted, its colour then a share of the surface's own where a ray meets it. */
+  readonly sheenPainted?: boolean;
+  readonly coat?: Clearcoat.Coat;
+  /** How its picture cuts it away, as alpha does, if it does. */
+  readonly cut?: Cut;
   readonly bounds?: Bvh.Box;
 }
+
+/** How a picture cuts a surface away, as Three's alpha does: masked, there only where its picture's alpha is at least `cutoff`, as an alpha test cuts a hair card; or blended, there as often as its picture's alpha times its `opacity`, as eyelashes drawn over a face are, which a ray takes as a chance, as hashed alpha does. */
+export type Cut =
+  | { readonly _tag: 'Masked'; readonly cutoff: number }
+  | { readonly _tag: 'Blended'; readonly opacity: number };
+
+/** What a trace is told of a scene's pictures, so it passes through what they cut away: how opaque the picture painting the placed shape `placed` is at `uv`, a whole where none paints it, and a chance, a number from nothing to a whole, fresh each time it is asked, for what is blended. */
+export interface Cutting {
+  readonly alphaAt: (placed: number, uv: readonly [number, number]) => number;
+  readonly chance: () => number;
+}
+
+/** What `cut`, as `flatten` lays it flat at its last number, makes of a surface whose picture is `alpha` opaque where a ray meets it, `chance` a fresh chance: whether the ray meets it there. */
+export const stands = (cut: number, alpha: number, chance: () => number): boolean =>
+  cut > 0 ? alpha >= cut : cut < 0 ? chance() < alpha * -cut : true;
 
 /** Which of a scene's finishes tilts a surface as a relief, as a normal map does, and how far, across its picture and down it, as Three's `normalScale` says. */
 export interface Relief {
@@ -298,6 +328,19 @@ export const flattenPlaced = (
     flat.set([...one.colour, roots[one.shape] ?? 0], base + 12);
     flat.set([...one.emissive, one.casts ? 1 : 0], base + 16);
     flat.set(one.glow === undefined ? [0, 0, 0, 0] : [1, one.glow, 0, 0], base + 32);
+    flat.set(
+      one.sheen === undefined ? [0, 0, 0, 0] : [...one.sheen.colour, one.sheen.roughness],
+      base + 36,
+    );
+    flat.set(
+      [
+        one.coat?.strength ?? 0,
+        one.coat?.roughness ?? 0,
+        one.sheenPainted === true ? 1 : 0,
+        one.cut === undefined ? 0 : one.cut._tag === 'Masked' ? one.cut.cutoff : -one.cut.opacity,
+      ],
+      base + 40,
+    );
     const material = one.material ?? matte;
     const painted = one.picture === undefined ? [0, 0] : [1, one.picture];
     if (material._tag === 'Surface') {
@@ -310,6 +353,18 @@ export const flattenPlaced = (
     } else if (material._tag === 'Matte') {
       flat.set([2, 1, 0, 0, ...painted, 0, 0], base + 20);
       flat.set(reliefOf(one), base + 28);
+    } else if (material._tag === 'Clear') {
+      flat.set([4, material.roughness, 0, material.ior, 0, 0, 0, 0], base + 20);
+    } else if (material._tag === 'Skin') {
+      const finish =
+        one.finish === undefined ? [0, 0] : [one.finish.roughness ? 1 : 0, one.finish.picture];
+      flat.set(
+        [3, material.roughness, material.radius[0], material.radius[1], ...painted, ...finish],
+        base + 20,
+      );
+      flat.set(reliefOf(one), base + 28);
+      // How far blue goes under it, where what glows keeps two numbers of nothing.
+      flat[base + 34] = material.radius[2];
     } else {
       flat.set(
         [
@@ -349,7 +404,7 @@ export const flatten = (
   };
 };
 
-/** How near a ray's start a triangle must be passed to count: nearer, it is the surface the ray left. */
+/** How near a ray's start a triangle must be passed to count, unless told otherwise: nearer, it is the surface the ray left. */
 export const NEAREST = 1e-4;
 
 /** Whether the ray from `origin` going `invert`'s inverse meets the box of node `node` of `nodes`, threaded, before `far`. */
@@ -405,7 +460,13 @@ const meetsLink = (
   const dot = (u: ReadonlyArray<number>, v: ReadonlyArray<number>) =>
     (u[0] ?? 0) * (v[0] ?? 0) + (u[1] ?? 0) * (v[1] ?? 0) + (u[2] ?? 0) * (v[2] ?? 0);
   const ba = [0, 1, 2].map((axis) => (b[axis] ?? 0) - (a[axis] ?? 0));
-  const oa = [0, 1, 2].map((axis) => (origin[axis] ?? 0) - (a[axis] ?? 0));
+  // Worked out from where the ray passes the link's middle, as the shader works it out, where a hair's width squared would be lost against the squares of metres it lies away.
+  const passing = dot(
+    [0, 1, 2].map((axis) => ((a[axis] ?? 0) + (b[axis] ?? 0)) / 2 - (origin[axis] ?? 0)),
+    way,
+  );
+  const near = [0, 1, 2].map((axis) => (origin[axis] ?? 0) + (way[axis] ?? 0) * passing);
+  const oa = [0, 1, 2].map((axis) => (near[axis] ?? 0) - (a[axis] ?? 0));
   const baba = dot(ba, ba);
   const bard = dot(ba, way);
   const baoa = dot(ba, oa);
@@ -425,14 +486,14 @@ const meetsLink = (
     return along > 0 && along < baba ? t : Infinity;
   })();
   const roundEnd = (end: ReadonlyArray<number>) => {
-    const from = [0, 1, 2].map((axis) => (origin[axis] ?? 0) - (end[axis] ?? 0));
+    const from = [0, 1, 2].map((axis) => (near[axis] ?? 0) - (end[axis] ?? 0));
     const endB = dot(way, from);
     const round = endB * endB - (dot(from, from) - radius * radius);
     return round > 0 ? -endB - Math.sqrt(round) : Infinity;
   };
-  const found = Math.min(alongSide, roundEnd(a), roundEnd(b));
+  const found = Math.min(alongSide, roundEnd(a), roundEnd(b)) + passing;
   const distance = found / long;
-  return distance > NEAREST ? distance : Infinity;
+  return distance > 0 ? distance : Infinity;
 };
 
 /** How far along the ray from `origin` going `direction` it meets the triangle at `triangle` of `triangles`, if it does: by Möller and Trumbore's test. */
@@ -473,7 +534,7 @@ const meets = (
     return Infinity;
   }
   const t = dot(e2, q) * scale;
-  return t > NEAREST ? t : Infinity;
+  return t > 0 ? t : Infinity;
 };
 
 /** What a ray meets first: how far along it, which placed shape, by its place in the flat scene, which way its surface faces there, in the scene, of length one, turned back toward where the ray came from, where it lies in its picture, and, for a strand, which way it runs there, from its root toward its tip, of length one. */
@@ -543,11 +604,32 @@ const facingAt = (triangles: Float32Array, item: number, point: ReadonlyArray<nu
   ];
 };
 
-/** What a ray meets: anything placed, or, traced for a shadow, only what casts one. */
-export type Meets = 'Anything' | 'Casting';
+/** What a ray meets: anything placed; traced for a shadow, only what casts one; or anything but what is clear, which lets light through. */
+export type Meets = 'Anything' | 'Casting' | 'Opaque';
+
+/** Where the triangle at `item` of `flat` lies in its picture at `point`, in its shape's own space, weighed between what its corners say, if they say it. */
+const uvAt = (
+  flat: Flat,
+  item: number,
+  point: ReadonlyArray<number>,
+): Option.Option<readonly [number, number]> => {
+  const said = item * CORNERS;
+  if ((flat.corners[said + 15] ?? 0) !== 1 || (flat.triangles[item * TRIANGLE + 3] ?? 0) === 1) {
+    return Option.none();
+  }
+  const weights = weightsAt(flat.triangles, item, point);
+  return Option.some([
+    (weights[0] ?? 0) * (flat.corners[said + 3] ?? 0) +
+      (weights[1] ?? 0) * (flat.corners[said + 11] ?? 0) +
+      (weights[2] ?? 0) * (flat.corners[said + 13] ?? 0),
+    (weights[0] ?? 0) * (flat.corners[said + 7] ?? 0) +
+      (weights[1] ?? 0) * (flat.corners[said + 12] ?? 0) +
+      (weights[2] ?? 0) * (flat.corners[said + 14] ?? 0),
+  ]);
+};
 
 /**
- * What the ray from `origin` going `direction` meets first in `flat` before `far`, if anything, of what it is `seeking`, as far along it as `direction` is long: the top hierarchy walked to the shapes whose boxes the ray meets, the ray turned into each shape's own space, and the shape's hierarchy walked to the triangles in the boxes it meets, each walk threaded, with no stack. Boxes the ray meets only past what it already met are passed by.
+ * What the ray from `origin` going `direction` meets first in `flat` before `far`, if anything, of what it is `seeking`, passing by whatever is nearer its start than `nearest`, the surface it left, as far along it as `direction` is long, and, told of the scene's pictures by `cutting`, whatever they cut away there: the top hierarchy walked to the shapes whose boxes the ray meets, the ray turned into each shape's own space, and the shape's hierarchy walked to the triangles in the boxes it meets, each walk threaded, with no stack. Boxes the ray meets only past what it already met are passed by.
  */
 export const trace = (
   flat: Flat,
@@ -555,6 +637,8 @@ export const trace = (
   direction: readonly [number, number, number],
   far: number,
   seeking: Meets = 'Anything',
+  nearest: number = NEAREST,
+  cutting?: Cutting,
 ): Option.Option<Hit> => {
   if (flat.placedCount === 0) {
     return Option.none();
@@ -583,7 +667,10 @@ export const trace = (
     const first = flat.placedNodes[at + 8] ?? 0;
     for (let placed = first; placed < first + count; placed += 1) {
       const base = placed * PLACED;
-      if (seeking === 'Casting' && (flat.placed[base + 19] ?? 0) === 0) {
+      if (
+        (seeking === 'Casting' && (flat.placed[base + 19] ?? 0) === 0) ||
+        (seeking === 'Opaque' && (flat.placed[base + 20] ?? 0) === 4)
+      ) {
         continue;
       }
       const row = (offset: number, point: readonly [number, number, number], w: number) =>
@@ -598,6 +685,24 @@ export const trace = (
         row(8, direction, 0),
       ] as const;
       const localInvert = inverted(localDirection);
+      const cut = cutting === undefined ? 0 : (flat.placed[base + 43] ?? 0);
+      /** Whether what the ray meets of this shape `distance` along it, on the triangle at `triangle`, is there, as its picture cuts it. */
+      const there = (triangle: number, distance: number) =>
+        cut === 0 ||
+        cutting === undefined ||
+        Option.match(
+          uvAt(
+            flat,
+            triangle,
+            [0, 1, 2].map(
+              (axis) => (localOrigin[axis] ?? 0) + (localDirection[axis] ?? 0) * distance,
+            ),
+          ),
+          {
+            onNone: () => true,
+            onSome: (uv) => stands(cut, cutting.alphaAt(placed, uv), cutting.chance),
+          },
+        );
       let shapeNode = flat.placed[base + 15] ?? 0;
       while (shapeNode !== -1) {
         const shapeAt = shapeNode * Bvh.THREADED;
@@ -614,7 +719,7 @@ export const trace = (
         const firstTriangle = flat.shapeNodes[shapeAt + 8] ?? 0;
         for (let triangle = firstTriangle; triangle < firstTriangle + triangles; triangle += 1) {
           const distance = meets(flat.triangles, triangle, localOrigin, localDirection);
-          if (distance < found.distance) {
+          if (distance > nearest && distance < found.distance && there(triangle, distance)) {
             found.distance = distance;
             found.placed = placed;
             found.item = triangle;
@@ -645,16 +750,7 @@ export const trace = (
           (weights[2] ?? 0) * (flat.corners[said + 8 + axis] ?? 0),
       )
     : facingAt(flat.triangles, found.item, point);
-  const uv: readonly [number, number] = smooth
-    ? [
-        (weights[0] ?? 0) * (flat.corners[said + 3] ?? 0) +
-          (weights[1] ?? 0) * (flat.corners[said + 11] ?? 0) +
-          (weights[2] ?? 0) * (flat.corners[said + 13] ?? 0),
-        (weights[0] ?? 0) * (flat.corners[said + 7] ?? 0) +
-          (weights[1] ?? 0) * (flat.corners[said + 12] ?? 0) +
-          (weights[2] ?? 0) * (flat.corners[said + 14] ?? 0),
-      ]
-    : [0, 0];
+  const uv = Option.getOrElse(uvAt(flat, found.item, point), () => [0, 0] as const);
   // Into the scene by the transpose of the rows that turn the scene into the shape's space, as a surface's facing is turned.
   const base = found.placed * PLACED;
   const turned = [0, 1, 2].map(
@@ -827,6 +923,13 @@ const colourOf = (
 
 /** What `material` is made of as light meets it: a surface as rough and as metal as it says, not metal where it says not; matte where it says nothing of how rough it is. */
 const surfaceOf = (material: Three.Material): Material => {
+  if (material instanceof SkinShading.SkinMaterial) {
+    return {
+      _tag: 'Skin',
+      roughness: material.roughness,
+      radius: [material.radius.x, material.radius.y, material.radius.z],
+    };
+  }
   const roughness: unknown = Reflect.get(material, 'roughness');
   const metalness: unknown = Reflect.get(material, 'metalness');
   return typeof roughness === 'number'
@@ -836,6 +939,133 @@ const surfaceOf = (material: Three.Material): Material => {
         metalness: typeof metalness === 'number' ? metalness : 0,
       }
     : matte;
+};
+
+/** How clear `material`, see-through, is, if it is all but invisible and unpainted, as a cornea or a pane is: as rough as it is, smooth if it says nothing, bending light as its index of refraction says, as glass does if it says nothing. */
+const clearOf = (material: Three.Material): Option.Option<Material> => {
+  const roughness: unknown = Reflect.get(material, 'roughness');
+  const ior: unknown = Reflect.get(material, 'ior');
+  return material.opacity <= CLEAR && Option.isNone(pictureOf(material, 'map'))
+    ? Option.some({
+        _tag: 'Clear',
+        roughness: typeof roughness === 'number' ? roughness : 0,
+        ior: typeof ior === 'number' ? ior : 1.5,
+      })
+    : Option.none();
+};
+
+/** How see-through a material must be, its opacity at most this, to be traced as clear rather than blended. */
+const CLEAR = 0.05;
+
+/** How `material`'s picture cuts it away, as Three's alpha does, its picture's alpha times its opacity: masked where it tests its alpha, there only where that is at least its cutoff, so where its picture's alpha is at least the cutoff over its opacity; and blended where it is see-through, or hashed. Unpainted, what is masked is wholly there, never cut, or wholly cut away, as its opacity is. */
+const cutOf = (material: Three.Material): Option.Option<Cut> => {
+  if (material.alphaTest > 0) {
+    // No opacity at all takes its cutoff past every alpha.
+    const cutoff = material.alphaTest / material.opacity;
+    return Option.isSome(pictureOf(material, 'map')) || cutoff > 1
+      ? Option.some({ _tag: 'Masked', cutoff })
+      : Option.none();
+  }
+  return material.transparent || material.alphaHash
+    ? Option.some({ _tag: 'Blended', opacity: material.opacity })
+    : Option.none();
+};
+
+/** Whether `cut` cuts a surface wholly away, whatever its picture: masked past what any alpha reaches, or blended with no opacity at all. */
+const isCutAway = (cut: Cut): boolean =>
+  cut._tag === 'Masked' ? cut.cutoff > 1 : cut.opacity <= 0;
+
+/** Whether the sheen of `material` is tinted as it is painted: its sheen's picture its own. */
+const sheenPaintedOf = (material: Three.Material) => {
+  const sheenPicture: unknown = Reflect.get(material, 'sheenColorMap');
+  const picture: unknown = Reflect.get(material, 'map');
+  return sheenPicture instanceof Three.Texture && sheenPicture === picture;
+};
+
+/** The sheen of `material`, as Three's physical material holds it: its sheen colour times its sheen, and how rough, if it has any; tinted as it is painted, its colour as a share of the material's own, which its picture paints alike. */
+const sheenOf = (material: Three.Material): Option.Option<Sheen.Layer> => {
+  const sheen: unknown = Reflect.get(material, 'sheen');
+  const colour: unknown = Reflect.get(material, 'sheenColor');
+  const roughness: unknown = Reflect.get(material, 'sheenRoughness');
+  const own: unknown = Reflect.get(material, 'color');
+  const painted = sheenPaintedOf(material) && own instanceof Three.Color;
+  const share = (part: number, of: number) => (painted ? (of > 0 ? part / of : 0) : part);
+  return typeof sheen === 'number' &&
+    sheen > 0 &&
+    colour instanceof Three.Color &&
+    typeof roughness === 'number' &&
+    Math.max(colour.r, colour.g, colour.b) > 0
+    ? Option.some({
+        colour: [
+          share(colour.r, own instanceof Three.Color ? own.r : 1) * sheen,
+          share(colour.g, own instanceof Three.Color ? own.g : 1) * sheen,
+          share(colour.b, own instanceof Three.Color ? own.b : 1) * sheen,
+        ],
+        roughness,
+      })
+    : Option.none();
+};
+
+/** The clear coat over `material`, as Three's physical material holds it: how much, and how rough, if it has any. */
+const coatOf = (material: Three.Material): Option.Option<Clearcoat.Coat> => {
+  const strength: unknown = Reflect.get(material, 'clearcoat');
+  const roughness: unknown = Reflect.get(material, 'clearcoatRoughness');
+  return typeof strength === 'number' && strength > 0 && typeof roughness === 'number'
+    ? Option.some({ strength, roughness })
+    : Option.none();
+};
+
+/** How many texels a side a picture a canvas can draw is drawn down to, to work out its colour on average. */
+const SMALL = 16;
+
+/** The bytes of `image` drawn down to `SMALL` texels a side, four a texel, if it is a picture a canvas can draw and a canvas is at hand, as in a browser. */
+const drawnSmall = (image: unknown): Uint8ClampedArray | undefined => {
+  const drawable =
+    (typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap) ||
+    (typeof HTMLImageElement !== 'undefined' && image instanceof HTMLImageElement) ||
+    (typeof HTMLCanvasElement !== 'undefined' && image instanceof HTMLCanvasElement) ||
+    (typeof OffscreenCanvas !== 'undefined' && image instanceof OffscreenCanvas);
+  // An image still loading draws as nothing at all.
+  const loading =
+    typeof HTMLImageElement !== 'undefined' && image instanceof HTMLImageElement && !image.complete;
+  if (!drawable || loading || typeof OffscreenCanvas === 'undefined') {
+    return undefined;
+  }
+  const context = new OffscreenCanvas(SMALL, SMALL).getContext('2d');
+  if (context === null) {
+    return undefined;
+  }
+  context.drawImage(image, 0, 0, SMALL, SMALL);
+  return context.getImageData(0, 0, SMALL, SMALL).data;
+};
+
+/** The colour `picture` paints on average, as linear light, red, green, and blue, read from sRGB if it is painted in it: from the bytes it holds, four a texel, as a data texture holds them, or, for a picture a canvas draws, as it draws it small. None for a picture whose texels are not at hand, such as one only the graphics device holds, or one a canvas would draw where there is none. */
+export const meanColourOf = (
+  picture: Three.Texture,
+): Option.Option<readonly [number, number, number]> => {
+  const image: unknown = picture.image;
+  const held: unknown = Reflect.get(Object(image), 'data');
+  const data = held instanceof Uint8Array ? held : drawnSmall(image);
+  if (data === undefined || data.length < 4 || data.length % 4 !== 0) {
+    return Option.none();
+  }
+  const linear = (byte: number) =>
+    picture.colorSpace === Three.SRGBColorSpace
+      ? Three.ColorManagement.colorSpaceToWorking(
+          new Three.Color(byte / 255, 0, 0),
+          Three.SRGBColorSpace,
+        ).r
+      : byte / 255;
+  // Every byte's linear light, worked out once.
+  const table = Array.from({ length: 256 }, (_, byte) => linear(byte));
+  const sum = [0, 0, 0];
+  const texels = data.length / 4;
+  for (let at = 0; at < data.length; at += 4) {
+    sum[0] = (sum[0] ?? 0) + (table[data[at] ?? 0] ?? 0);
+    sum[1] = (sum[1] ?? 0) + (table[data[at + 1] ?? 0] ?? 0);
+    sum[2] = (sum[2] ?? 0) + (table[data[at + 2] ?? 0] ?? 0);
+  }
+  return Option.some([(sum[0] ?? 0) / texels, (sum[1] ?? 0) / texels, (sum[2] ?? 0) / texels]);
 };
 
 /** The picture `material` holds as `key`, if any. */
@@ -893,10 +1123,11 @@ const versionOf = (geometry: Three.BufferGeometry) =>
     geometry.drawRange.count,
   ].join(':');
 
-/** What a gathering gathers besides meshes, and how: the strands of the hair drawn, if `strands`, where they are drawn now, built anew every time, so best asked for once, as a photograph is; and where a mesh bent by its bones or morphs is posed, `Here`, every frame, unless told `OnDevice`, laid once at rest and posed by the graphics device, as `Poser` poses it, in a box its bones hold. */
+/** What a gathering gathers besides meshes, and how: the strands of the hair drawn, if `strands`, where they are drawn now, built anew every time, so best asked for once, as a photograph is; what is see-through, if `seeThrough`, which only a photograph traces: clear where it is all but invisible and unpainted, as a cornea is, and blended otherwise, as `Cut` has it, all of it left out unless asked for; and where a mesh bent by its bones or morphs is posed, `Here`, every frame, unless told `OnDevice`, laid once at rest and posed by the graphics device, as `Poser` poses it, in a box its bones hold. */
 export interface GatheringOptions {
   readonly strands?: boolean;
   readonly posing?: 'Here' | 'OnDevice';
+  readonly seeThrough?: boolean;
 }
 
 /** How far what a bent mesh draws may lie from its rest: from its bones, as far as any corner lies from a bone it follows at rest, and from its rest for every morph, as far as the morph moves any corner, each as far as it is turned. */
@@ -1074,7 +1305,16 @@ export const gathering = (options: GatheringOptions = {}): Gathering => {
           return;
         }
         const material = materialOf(object);
-        if (material === undefined || material.transparent || !material.visible) {
+        if (material === undefined || !material.visible) {
+          return;
+        }
+        // What is see-through is left out unless asked for: then what is all but invisible and unpainted is clear, as a cornea is, which still shines, and the rest blended.
+        if (material.transparent && options.seeThrough !== true) {
+          return;
+        }
+        const clear = material.transparent ? clearOf(material) : Option.none();
+        const cut = Option.isSome(clear) ? Option.none() : cutOf(material);
+        if (Option.exists(cut, isCutAway)) {
           return;
         }
         const shape = drawnShapeOf(object);
@@ -1094,6 +1334,8 @@ export const gathering = (options: GatheringOptions = {}): Gathering => {
         );
         const painted = Option.map(pictureOf(material, 'map'), pictures.numberOf);
         const glowing = Option.map(pictureOf(material, 'emissiveMap'), pictures.numberOf);
+        const sheened = sheenOf(material);
+        const coated = coatOf(material);
         // Three's standard material reads how rough it is and how metal from a picture each, which a model loaded usually makes one.
         const rough = pictureOf(material, 'roughnessMap');
         const metal = pictureOf(material, 'metalnessMap');
@@ -1116,10 +1358,14 @@ export const gathering = (options: GatheringOptions = {}): Gathering => {
           const plain = {
             shape: index,
             matrix,
-            colour,
+            // What is clear shows what is behind it as much as it is see-through, untinted, as alpha blends it, whatever its colour.
+            colour: Option.isSome(clear)
+              ? ([1 - material.opacity, 1 - material.opacity, 1 - material.opacity] as const)
+              : colour,
             emissive,
-            casts: object.castShadow,
-            material: surfaceOf(material),
+            // What is clear lets the sun through: it casts no shadow.
+            casts: object.castShadow && Option.isNone(clear),
+            material: Option.getOrElse(clear, () => surfaceOf(material)),
             // Posed by the device, it is held in a box its bones and morphs hold now.
             ...(rest === undefined
               ? {}
@@ -1137,9 +1383,21 @@ export const gathering = (options: GatheringOptions = {}): Gathering => {
             onNone: () => withFinish,
             onSome: (tilted) => ({ ...withFinish, relief: tilted }),
           });
-          return Option.match(glowing, {
+          const withGlow = Option.match(glowing, {
             onNone: () => withRelief,
             onSome: (glow) => ({ ...withRelief, glow }),
+          });
+          const withSheen = Option.match(sheened, {
+            onNone: () => withGlow,
+            onSome: (sheen) => ({ ...withGlow, sheen, sheenPainted: sheenPaintedOf(material) }),
+          });
+          const withCoat = Option.match(coated, {
+            onNone: () => withSheen,
+            onSome: (coat) => ({ ...withSheen, coat }),
+          });
+          return Option.match(cut, {
+            onNone: () => withCoat,
+            onSome: (cutAway) => ({ ...withCoat, cut: cutAway }),
           });
         };
         if (object instanceof Three.InstancedMesh) {

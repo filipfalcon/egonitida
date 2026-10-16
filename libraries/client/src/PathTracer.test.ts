@@ -173,6 +173,306 @@ describe('PathTracer.radiance', () => {
   });
 });
 
+describe('PathTracer.radiance under the sun', () => {
+  it('blurs the edge of a shadow as far as the sun is wide, seen from how far it is cast', () => {
+    const lighting: PathTracer.Lighting = {
+      up: [0, 0, 0],
+      down: [0, 0, 0],
+      environment: Option.none(),
+      suns: [{ toward: [0, 1, 0], irradiance: [1, 1, 1] }],
+    };
+    // A box a metre across, its edge at x = 0.5, its bottom twenty metres above a floor.
+    const flat = TracedScene.flatten(
+      [floor, box],
+      [placed(0, [1, 1, 1]), placed(1, [0, 0, 0], { at: [0, 20.5, 0] })],
+    );
+    const litAt = (x: number) => {
+      const random = numbers(6);
+      const paths = 2000;
+      let sum = 0;
+      for (let path = 0; path < paths; path++) {
+        sum += (PathTracer.radiance(flat, [x, 0.5, 0], down, lighting, random)[0] ?? 0) / paths;
+      }
+      return sum * Math.PI;
+    };
+
+    // Right under the box's edge, half the sun is hidden; a little in or out from it, more or less.
+    expect(litAt(0.5)).toBeGreaterThan(0.3);
+    expect(litAt(0.5)).toBeLessThan(0.7);
+    expect(litAt(0.4)).toBeLessThan(litAt(0.5));
+    expect(litAt(0.6)).toBeGreaterThan(litAt(0.5));
+    expect(litAt(0)).toBeCloseTo(0, 6);
+    expect(litAt(1)).toBeCloseTo(1, 3);
+  });
+});
+
+describe('PathTracer.radiance through what is clear', () => {
+  /** A pane, a box a centimetre thick and ten metres across, clear, a metre above a white matte floor. */
+  const paned = TracedScene.flatten(
+    [floor, box],
+    [
+      placed(0, [1, 1, 1]),
+      {
+        shape: 1,
+        matrix: new Three.Matrix4().compose(
+          new Three.Vector3(0, 1, 0),
+          new Three.Quaternion(),
+          new Three.Vector3(10, 0.01, 10),
+        ),
+        colour: [1, 1, 1],
+        emissive: [0, 0, 0],
+        casts: false,
+        material: { _tag: 'Clear', roughness: 0.05, ior: 1.5 },
+      },
+    ],
+  );
+  const seenOf = (
+    lighting: PathTracer.Lighting,
+    origin: readonly [number, number, number],
+    direction: readonly [number, number, number],
+  ) => {
+    const random = numbers(8);
+    const paths = 4000;
+    let sum = 0;
+    for (let path = 0; path < paths; path++) {
+      sum += (PathTracer.radiance(paned, origin, direction, lighting, random)[0] ?? 0) / paths;
+    }
+    return sum;
+  };
+
+  it('lets the floor show through it, as little dimmed as its shine takes, and the sun light the floor through it', () => {
+    const sunlit: PathTracer.Lighting = {
+      up: [0, 0, 0],
+      down: [0, 0, 0],
+      environment: Option.none(),
+      suns: [{ toward: [0, 1, 0], irradiance: [1, 1, 1] }],
+    };
+
+    // Through both its faces, each taking about four hundredths, seen aside from where it mirrors the sun.
+    const seen = seenOf(sunlit, [-1, 3, 0.1], [0.287, -0.958, 0]);
+    expect(seen).toBeGreaterThan(0.85 / Math.PI);
+    // A little more than the floor alone shows: the floor sees itself in the pane too.
+    expect(seen).toBeLessThan(1.08 / Math.PI);
+  });
+
+  it('shines the sun back off it where it mirrors the sun toward the eye', () => {
+    const sunlit: PathTracer.Lighting = {
+      up: [0, 0, 0],
+      down: [0, 0, 0],
+      environment: Option.none(),
+      suns: [{ toward: [-0.6, 0.8, 0], irradiance: [1, 1, 1] }],
+    };
+
+    // Seen as the sun mirrors off it toward the eye, and seen aside from that.
+    const mirrored = seenOf(sunlit, [3, 5, 0], [-0.6, -0.8, 0]);
+    const aside = seenOf(sunlit, [-3, 5, 0], [0.6, -0.8, 0]);
+    expect(mirrored).toBeGreaterThan(aside * 3);
+  });
+});
+
+describe('PathTracer.radiance off cloth', () => {
+  /** A white matte floor, under a white sheen as rough as `roughness` if any. */
+  const floorOf = (roughness: number | undefined) =>
+    TracedScene.flatten(
+      [floor],
+      [
+        {
+          ...placed(0, [0.8, 0.8, 0.8]),
+          ...(roughness === undefined ? {} : { sheen: { colour: [1, 1, 1], roughness } }),
+        },
+      ],
+    );
+  /** The light seen off `flat` from `origin` the way `direction`, on average over many paths, red. */
+  const seenOf = (
+    flat: TracedScene.Flat,
+    lighting: PathTracer.Lighting,
+    origin: readonly [number, number, number],
+    direction: readonly [number, number, number],
+  ) => {
+    const random = numbers(4);
+    const paths = 4000;
+    let sum = 0;
+    for (let path = 0; path < paths; path++) {
+      sum += (PathTracer.radiance(flat, origin, direction, lighting, random)[0] ?? 0) / paths;
+    }
+    return sum;
+  };
+
+  it('glints where it is seen and lit at a glance, as velvet does', () => {
+    const glancing: PathTracer.Lighting = {
+      up: [0, 0, 0],
+      down: [0, 0, 0],
+      environment: Option.none(),
+      suns: [{ toward: [-0.97, 0.24, 0], irradiance: [1, 1, 1] }],
+    };
+    const seen = [0.97, -0.24, 0] as const;
+    const from = [-4, 1, 0] as const;
+
+    expect(seenOf(floorOf(0.5), glancing, from, seen)).toBeGreaterThan(
+      seenOf(floorOf(undefined), glancing, from, seen) * 1.5,
+    );
+  });
+
+  it('glints the colour of its fibres where its sheen is tinted as it is painted, and white where it is not', () => {
+    const glancing: PathTracer.Lighting = {
+      up: [0, 0, 0],
+      down: [0, 0, 0],
+      environment: Option.none(),
+      suns: [{ toward: [-0.97, 0.24, 0], irradiance: [1, 1, 1] }],
+    };
+    const red = (painted: boolean) =>
+      TracedScene.flatten(
+        [floor],
+        [
+          {
+            ...placed(0, [0.8, 0.05, 0.05]),
+            sheen: { colour: [1, 1, 1], roughness: 0.5 },
+            sheenPainted: painted,
+          },
+        ],
+      );
+    const seen = (flat: TracedScene.Flat) => {
+      const random = numbers(4);
+      const sum = [0, 0, 0];
+      for (let path = 0; path < 2000; path++) {
+        const light = PathTracer.radiance(flat, [-4, 1, 0], [0.97, -0.24, 0], glancing, random);
+        for (let part = 0; part < 3; part++) {
+          sum[part] = (sum[part] ?? 0) + (light[part] ?? 0);
+        }
+      }
+      return sum;
+    };
+    const [paintedRed = 0, paintedGreen = 0] = seen(red(true));
+    const [whiteRed = 0, whiteGreen = 0] = seen(red(false));
+
+    expect(paintedGreen / paintedRed).toBeLessThan((whiteGreen / whiteRed) * 0.5);
+  });
+
+  it('sends back no more than reaches it from a sky alike all round', () => {
+    const even: PathTracer.Lighting = {
+      up: [1, 1, 1],
+      down: [1, 1, 1],
+      environment: Option.none(),
+      suns: [],
+    };
+
+    for (const direction of [down, [0.9, -0.44, 0]] as const) {
+      const seen = seenOf(floorOf(0.4), even, [-1, 1, 0], direction);
+      expect(seen).toBeLessThan(1.02);
+      expect(seen).toBeGreaterThan(0.6);
+    }
+  });
+});
+
+describe('PathTracer.radiance off a clear coat', () => {
+  /** A matte floor of `colour`, under a clear coat as rough as `roughness` if any. */
+  const floorOf = (colour: number, roughness: number | undefined) =>
+    TracedScene.flatten(
+      [floor],
+      [
+        {
+          ...placed(0, [colour, colour, colour]),
+          ...(roughness === undefined ? {} : { coat: { strength: 1, roughness } }),
+        },
+      ],
+    );
+  /** The light seen off `flat` from `origin` the way `direction`, on average over many paths, red. */
+  const seenOf = (
+    flat: TracedScene.Flat,
+    lighting: PathTracer.Lighting,
+    origin: readonly [number, number, number],
+    direction: readonly [number, number, number],
+  ) => {
+    const random = numbers(6);
+    const paths = 4000;
+    let sum = 0;
+    for (let path = 0; path < paths; path++) {
+      sum += (PathTracer.radiance(flat, origin, direction, lighting, random)[0] ?? 0) / paths;
+    }
+    return sum;
+  };
+  const even: PathTracer.Lighting = {
+    up: [1, 1, 1],
+    down: [1, 1, 1],
+    environment: Option.none(),
+    suns: [],
+  };
+
+  it('mirrors a sun off a black surface under it, where bare it shows nothing', () => {
+    const sunlit: PathTracer.Lighting = {
+      up: [0, 0, 0],
+      down: [0, 0, 0],
+      environment: Option.none(),
+      suns: [{ toward: [-0.6, 0.8, 0], irradiance: [1, 1, 1] }],
+    };
+
+    const mirrored = seenOf(floorOf(0, 0.1), sunlit, [3, 4, 0], [-0.6, -0.8, 0]);
+    const aside = seenOf(floorOf(0, 0.1), sunlit, [-3, 4, 0], [0.6, -0.8, 0]);
+    expect(mirrored).toBeGreaterThan(aside * 10);
+    expect(seenOf(floorOf(0, undefined), sunlit, [3, 4, 0], [-0.6, -0.8, 0])).toBeCloseTo(0, 6);
+  });
+
+  it('sends back from a sky alike all round what its coat reflects over a black surface, more at a glance, and about all over a white one', () => {
+    const square = seenOf(floorOf(0, 0.1), even, [0, 1, 0], down);
+    const glancing = seenOf(floorOf(0, 0.1), even, [-4, 1, 0], [0.97, -0.24, 0]);
+
+    expect(square).toBeGreaterThan(0.03);
+    expect(square).toBeLessThan(0.06);
+    expect(glancing).toBeGreaterThan(square * 2);
+    expect(seenOf(floorOf(0.8, 0.1), even, [0, 1, 0], down)).toBeCloseTo(0.8, 1);
+  });
+});
+
+describe('PathTracer.radiance through skin', () => {
+  /** A cube of `material` a centimetre across, at the origin, lit by a sun straight above and nothing else. */
+  const cube = (material: TracedScene.Material) =>
+    TracedScene.flatten(
+      [box],
+      [
+        {
+          shape: 0,
+          matrix: new Three.Matrix4().makeScale(0.01, 0.01, 0.01),
+          colour: [0.8, 0.5, 0.35],
+          emissive: [0, 0, 0],
+          casts: true,
+          material,
+        },
+      ],
+    );
+  const lighting: PathTracer.Lighting = {
+    up: [0, 0, 0],
+    down: [0, 0, 0],
+    environment: Option.none(),
+    suns: [{ toward: [0, 1, 0], irradiance: [1, 1, 1] }],
+  };
+  /** The light seen on the cube's side a millimetre below its top, which the sun does not reach, on average over many paths. */
+  const sideOf = (flat: TracedScene.Flat) => {
+    const random = numbers(9);
+    const paths = 3000;
+    const sum = [0, 0, 0];
+    for (let path = 0; path < paths; path++) {
+      const seen = PathTracer.radiance(flat, [0.1, 0.004, 0], [-1, 0, 0], lighting, random);
+      for (let part = 0; part < 3; part++) {
+        sum[part] = (sum[part] ?? 0) + (seen[part] ?? 0) / paths;
+      }
+    }
+    return sum;
+  };
+
+  it('lights the side of skin the sun does not reach, by light let in at its top, red the most', () => {
+    const [red = 0, green = 0, blue = 0] = sideOf(
+      cube({ _tag: 'Skin', roughness: 0.5, radius: [0.00367, 0.00137, 0.00068] }),
+    );
+    const [plain = 0] = sideOf(cube({ _tag: 'Surface', roughness: 0.5, metalness: 0 }));
+
+    expect(red).toBeGreaterThan(0.01);
+    expect(red).toBeGreaterThan(green);
+    expect(green).toBeGreaterThan(blue);
+    // The sun's disc only just peeks over the side's edge: next to nothing reaches it, far less than skin carries there.
+    expect(plain).toBeLessThan(red / 20);
+  });
+});
+
 describe('PathTracer.radiance through hair', () => {
   /** One strand along x, a centimetre thick, lying at y = 0. */
   const strand = TracedScene.strandsOf(

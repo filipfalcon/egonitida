@@ -6,7 +6,7 @@ import * as SceneTracer from '#src/SceneTracer.ts';
 const lightAt = (flat: Float32Array, index: number) =>
   Array.from(flat.slice(index * SceneTracer.LIGHT, (index + 1) * SceneTracer.LIGHT));
 
-describe('the direct lights a scene is shadowed from', () => {
+describe('the direct lights a scene is traced with', () => {
   it('lays out a point light where it shines from, as bright as its colour and intensity, as far as it reaches and how it falls off', () => {
     const scene = new Three.Scene();
     const torch = new Three.PointLight(0xff8000, 12, 10, 2);
@@ -52,16 +52,27 @@ describe('the direct lights a scene is shadowed from', () => {
     expect(shone[10]).toBeCloseTo(Math.SQRT1_2);
   });
 
-  it('leaves out lights Three.js shadows with a map, lights not drawn, and lights giving none', () => {
+  it('leaves out lights not drawn and lights giving none', () => {
     const scene = new Three.Scene();
-    const mapped = new Three.PointLight(0xffffff, 1);
-    mapped.castShadow = true;
     const hidden = new Three.PointLight(0xffffff, 1);
     hidden.visible = false;
     const dark = new Three.PointLight(0xffffff, 0);
-    scene.add(mapped, hidden, dark, new Three.AmbientLight(0xffffff, 1));
+    scene.add(hidden, dark, new Three.AmbientLight(0xffffff, 1));
     scene.updateMatrixWorld();
 
     expect(SceneTracer.directLights(scene)).toHaveLength(0);
+  });
+
+  it('marks a light Three.js shadows with a map, so its shadow is left to the map while what it lights off the screen is still lit by it', () => {
+    const scene = new Three.Scene();
+    const sun = new Three.DirectionalLight(0xffffff, 3);
+    sun.castShadow = true;
+    const torch = new Three.PointLight(0xffffff, 1);
+    scene.add(sun, torch);
+    scene.updateMatrixWorld();
+
+    const flat = SceneTracer.directLights(scene);
+    expect(lightAt(flat, 0)[14]).toBe(1);
+    expect(lightAt(flat, 1)[14]).toBe(0);
   });
 });

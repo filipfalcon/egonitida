@@ -3,6 +3,8 @@ import { Quaternion, Strands } from '@egonitida/core';
 import { Effect, Option } from 'effect';
 import * as Three from 'three/webgpu';
 import * as Hairing from '#src/Hairing.ts';
+import * as Skin from '#src/Skin.ts';
+import * as SkinShading from '#src/SkinShading.ts';
 import * as TracedScene from '#src/TracedScene.ts';
 
 /** A stream of numbers from 0 to 1 that is the same for the same seed. */
@@ -476,6 +478,249 @@ describe('what a traced scene holds of how its shapes are made', () => {
 
     expect(materialOf(flat)[0]).toBe(2);
   });
+
+  it('gathers a sheen tinted as its surface is painted as such, its colour then a share of the surface’s own', () => {
+    const scene = new Three.Scene();
+    const picture = new Three.Texture();
+    const shirt = new Three.Mesh(
+      new Three.BoxGeometry(1, 1, 1),
+      new Three.MeshPhysicalMaterial({
+        map: picture,
+        sheen: 0.2,
+        sheenColor: new Three.Color(1, 1, 1),
+        sheenColorMap: picture,
+      }),
+    );
+    shirt.position.z = -5;
+    scene.add(shirt);
+
+    const flat = TracedScene.gathering().gather(scene, new Three.PerspectiveCamera());
+
+    expect(flat.placed[42]).toBe(1);
+  });
+
+  it('gathers the sheen of cloth as Three’s physical material holds it, its colour times how much, and how rough', () => {
+    const scene = new Three.Scene();
+    const shirt = new Three.Mesh(
+      new Three.BoxGeometry(1, 1, 1),
+      new Three.MeshPhysicalMaterial({
+        roughness: 0.8,
+        sheen: 0.5,
+        sheenColor: new Three.Color(1, 0.5, 0.25),
+        sheenRoughness: 0.4,
+      }),
+    );
+    const plain = new Three.Mesh(new Three.BoxGeometry(1, 1, 1), new Three.MeshStandardMaterial());
+    shirt.position.z = -5;
+    plain.position.z = -5;
+    plain.position.x = 3;
+    scene.add(shirt);
+
+    const flat = TracedScene.gathering().gather(scene, new Three.PerspectiveCamera());
+    scene.add(plain);
+    scene.remove(shirt);
+    const bare = TracedScene.gathering().gather(scene, new Three.PerspectiveCamera());
+
+    const sheen = Array.from(flat.placed.slice(36, 40));
+    const sheenColour = new Three.Color(1, 0.5, 0.25);
+    expect(sheen[0]).toBeCloseTo(sheenColour.r * 0.5, 6);
+    expect(sheen[1]).toBeCloseTo(sheenColour.g * 0.5, 6);
+    expect(sheen[2]).toBeCloseTo(sheenColour.b * 0.5, 6);
+    expect(sheen[3]).toBeCloseTo(0.4, 6);
+    expect(Array.from(bare.placed.slice(36, 40))).toEqual([0, 0, 0, 0]);
+  });
+
+  it('gathers the clear coat over a surface as Three’s physical material holds it, how much and how rough, and none where it has none', () => {
+    const scene = new Three.Scene();
+    const ball = new Three.Mesh(
+      new Three.BoxGeometry(1, 1, 1),
+      new Three.MeshPhysicalMaterial({ roughness: 0.45, clearcoat: 0.8, clearcoatRoughness: 0.1 }),
+    );
+    const plain = new Three.Mesh(new Three.BoxGeometry(1, 1, 1), new Three.MeshStandardMaterial());
+    ball.position.z = -5;
+    plain.position.z = -5;
+    scene.add(ball);
+
+    const flat = TracedScene.gathering().gather(scene, new Three.PerspectiveCamera());
+    scene.add(plain);
+    scene.remove(ball);
+    const bare = TracedScene.gathering().gather(scene, new Three.PerspectiveCamera());
+
+    const coat = Array.from(flat.placed.slice(40, 44));
+    expect(coat[0]).toBeCloseTo(0.8, 6);
+    expect(coat[1]).toBeCloseTo(0.1, 6);
+    expect(Array.from(bare.placed.slice(40, 44))).toEqual([0, 0, 0, 0]);
+  });
+
+  it('gathers what is all but invisible and unpainted as clear, as a cornea or a pane is, casting no shadow, and the rest of what is see-through as blended, as often there as it is opaque', () => {
+    const scene = new Three.Scene();
+    const cornea = new Three.Mesh(
+      new Three.BoxGeometry(1, 1, 1),
+      new Three.MeshPhysicalMaterial({
+        transparent: true,
+        opacity: 0.02,
+        roughness: 0.03,
+        ior: 1.376,
+      }),
+    );
+    const lashes = new Three.Mesh(
+      new Three.BoxGeometry(1, 1, 1),
+      new Three.MeshStandardMaterial({
+        transparent: true,
+        opacity: 0.9,
+        map: new Three.Texture(),
+      }),
+    );
+    const veil = new Three.Mesh(
+      new Three.BoxGeometry(1, 1, 1),
+      new Three.MeshStandardMaterial({ transparent: true, opacity: 0.5 }),
+    );
+    cornea.castShadow = true;
+    cornea.position.z = -5;
+    lashes.position.set(3, 0, -5);
+    veil.position.set(-3, 0, -5);
+    scene.add(cornea, lashes, veil);
+
+    const flat = TracedScene.gathering({ seeThrough: true }).gather(
+      scene,
+      new Three.PerspectiveCamera(),
+    );
+    // Unless told to gather what is see-through, it leaves it all out, as the game's tracing does.
+    expect(TracedScene.gathering().gather(scene, new Three.PerspectiveCamera()).placedCount).toBe(
+      0,
+    );
+
+    expect(flat.placedCount).toBe(3);
+    const placedAt = (x: number) =>
+      Option.getOrThrow(TracedScene.trace(flat, [x, 0, 0], [0, 0, -1], 100)).placed *
+      TracedScene.PLACED;
+    const clear = placedAt(0);
+    // What shows through it, as much as it is see-through, untinted, as alpha blends it.
+    expect(Array.from(flat.placed.slice(clear + 12, clear + 15))).toEqual(
+      [0.98, 0.98, 0.98].map((value) => Math.fround(value)),
+    );
+    const [kind, rough, , ior] = Array.from(flat.placed.slice(clear + 20, clear + 28));
+    expect(kind).toBe(4);
+    expect(rough).toBeCloseTo(0.03, 6);
+    expect(ior).toBeCloseTo(1.376, 5);
+    // It casts no shadow, and nothing of it is cut away.
+    expect(flat.placed[clear + 19]).toBe(0);
+    expect(flat.placed[clear + 43]).toBe(0);
+    // What is blended is there as often as it is opaque, its picture's alpha times its opacity, as Three blends it.
+    expect(flat.placed[placedAt(3) + 43]).toBeCloseTo(-0.9, 6);
+    expect(flat.placed[placedAt(-3) + 43]).toBeCloseTo(-0.5, 6);
+    expect(flat.placed[placedAt(3) + 20]).toBe(0);
+  });
+
+  it('gathers what is masked as cut where its alpha falls short of its cutoff, as Three’s alpha test cuts it, its opacity and all', () => {
+    const scene = new Three.Scene();
+    const card = (material: Three.MeshStandardMaterial, x: number) => {
+      const mesh = new Three.Mesh(new Three.BoxGeometry(1, 1, 1), material);
+      mesh.position.set(x, 0, -5);
+      scene.add(mesh);
+    };
+    card(new Three.MeshStandardMaterial({ map: new Three.Texture(), alphaTest: 0.5 }), 0);
+    card(
+      new Three.MeshStandardMaterial({ map: new Three.Texture(), alphaTest: 0.5, opacity: 0.8 }),
+      3,
+    );
+    // Unpainted, it is wholly there or wholly cut away.
+    card(new Three.MeshStandardMaterial({ alphaTest: 0.5 }), 6);
+    card(new Three.MeshStandardMaterial({ alphaTest: 0.5, opacity: 0.4 }), 9);
+
+    const flat = TracedScene.gathering().gather(scene, new Three.PerspectiveCamera());
+
+    expect(flat.placedCount).toBe(3);
+    const cutAt = (x: number) =>
+      flat.placed[
+        Option.getOrThrow(TracedScene.trace(flat, [x, 0, 0], [0, 0, -1], 100)).placed *
+          TracedScene.PLACED +
+          43
+      ];
+    expect(cutAt(0)).toBeCloseTo(0.5, 6);
+    // Its picture's alpha times its opacity at least its cutoff: its picture's alpha at least the cutoff over its opacity.
+    expect(cutAt(3)).toBeCloseTo(0.625, 6);
+    expect(cutAt(6)).toBe(0);
+    expect(Option.isNone(TracedScene.trace(flat, [9, 0, 0], [0, 0, -1], 100))).toBe(true);
+  });
+
+  it('passes through what a picture cuts away, as alpha cuts it, and stops where it is there, for a shadow too', () => {
+    const scene = new Three.Scene();
+    const card = new Three.Mesh(
+      new Three.PlaneGeometry(2, 2),
+      new Three.MeshStandardMaterial({ map: new Three.Texture(), alphaTest: 0.5 }),
+    );
+    card.position.z = -3;
+    card.castShadow = true;
+    const wall = new Three.Mesh(new Three.BoxGeometry(4, 4, 1), new Three.MeshStandardMaterial());
+    wall.position.z = -6;
+    wall.castShadow = true;
+    scene.add(card, wall);
+    const flat = TracedScene.gathering().gather(scene, new Three.PerspectiveCamera());
+    // Its picture cut away on its left half, as a strand is cut out of a hair card.
+    const cutting: TracedScene.Cutting = {
+      alphaAt: (_placed, [u]) => (u < 0.5 ? 0.2 : 0.9),
+      chance: () => 0.5,
+    };
+    const distanceAt = (x: number, seeking: TracedScene.Meets, cut?: TracedScene.Cutting) =>
+      Option.getOrThrow(
+        TracedScene.trace(flat, [x, 0, 0], [0, 0, -1], 100, seeking, TracedScene.NEAREST, cut),
+      ).distance;
+
+    for (const seeking of ['Anything', 'Casting', 'Opaque'] as const) {
+      expect(distanceAt(-0.5, seeking, cutting)).toBeCloseTo(5.5, 5);
+      expect(distanceAt(0.5, seeking, cutting)).toBeCloseTo(3, 5);
+      // Told nothing of its pictures, it is wholly there.
+      expect(distanceAt(-0.5, seeking)).toBeCloseTo(3, 5);
+    }
+  });
+
+  it('passes through what is blended as often as it is see-through', () => {
+    const scene = new Three.Scene();
+    const veil = new Three.Mesh(
+      new Three.PlaneGeometry(2, 2),
+      new Three.MeshStandardMaterial({ map: new Three.Texture(), transparent: true, opacity: 0.5 }),
+    );
+    veil.position.z = -3;
+    const wall = new Three.Mesh(new Three.BoxGeometry(4, 4, 1), new Three.MeshStandardMaterial());
+    wall.position.z = -6;
+    scene.add(veil, wall);
+    const flat = TracedScene.gathering({ seeThrough: true }).gather(
+      scene,
+      new Three.PerspectiveCamera(),
+    );
+    // Its picture's alpha 0.6, times its opacity: there three times in ten.
+    const distanceBy = (chance: number) =>
+      Option.getOrThrow(
+        TracedScene.trace(flat, [0, 0, 0], [0, 0, -1], 100, 'Anything', TracedScene.NEAREST, {
+          alphaAt: () => 0.6,
+          chance: () => chance,
+        }),
+      ).distance;
+
+    expect(distanceBy(0.2)).toBeCloseTo(3, 5);
+    expect(distanceBy(0.4)).toBeCloseTo(5.5, 5);
+  });
+
+  it('gathers skin as skin, as rough as it is, and how far each colour goes under it', () => {
+    const scene = new Three.Scene();
+    const cheek = new Three.Mesh(
+      new Three.BoxGeometry(1, 1, 1),
+      new Three.MeshStandardMaterial({ name: 'skin', roughness: 0.45 }),
+    );
+    cheek.position.z = -5;
+    scene.add(cheek);
+    Effect.runSync(SkinShading.fit(scene, (material) => material.name === 'skin'));
+
+    const flat = TracedScene.gathering().gather(scene, new Three.PerspectiveCamera());
+
+    const [kind, rough, red, green] = materialOf(flat);
+    expect(kind).toBe(3);
+    expect(rough).toBeCloseTo(0.45, 6);
+    expect(red).toBeCloseTo(Skin.RADIUS[0] / 1000, 6);
+    expect(green).toBeCloseTo(Skin.RADIUS[1] / 1000, 6);
+    expect(flat.placed[34]).toBeCloseTo(Skin.RADIUS[2] / 1000, 6);
+  });
 });
 
 describe('which way what a ray meets faces', () => {
@@ -870,4 +1115,64 @@ describe('a scene gathered with how its surfaces face and its pictures', () => {
         expect(Option.isNone(TracedScene.trace(plain, [0.1, 1.65, 0], [0, 0, -1], 100))).toBe(true);
       }),
   );
+});
+
+describe('TracedScene.meanColourOf', () => {
+  it('is the colour a picture of bytes paints on average, as linear light, read from sRGB', () => {
+    // Half its texels mid grey in sRGB, half black: on average a quarter of white, linear.
+    const bytes = new Uint8Array(4 * 4 * 4).map((_, at) =>
+      at % 4 === 3 ? 255 : Math.floor(at / 4) % 2 === 0 ? 188 : 0,
+    );
+    const picture = new Three.DataTexture(bytes, 4, 4, Three.RGBAFormat);
+    picture.colorSpace = Three.SRGBColorSpace;
+
+    const mean = TracedScene.meanColourOf(picture);
+
+    expect(Option.isSome(mean)).toBe(true);
+    for (const part of Option.getOrElse(mean, () => [0, 0, 0])) {
+      expect(part).toBeCloseTo(0.25, 2);
+    }
+  });
+
+  it('is none for a picture whose texels it cannot read', () => {
+    expect(Option.isNone(TracedScene.meanColourOf(new Three.Texture()))).toBe(true);
+  });
+});
+
+describe('what a ray passes by', () => {
+  const pane = TracedScene.shapeOf(new Float32Array([-5, -5, 0, 5, -5, 0, 0, 5, 0]));
+  const placedAs = (material: TracedScene.Material, z: number): TracedScene.Placed => ({
+    shape: 0,
+    matrix: new Three.Matrix4().makeTranslation(0, 0, z),
+    colour: [1, 1, 1],
+    emissive: [0, 0, 0],
+    casts: true,
+    material,
+  });
+
+  it('passes by what is clear, traced for what is opaque, and meets what is not', () => {
+    const flat = TracedScene.flatten(
+      [pane],
+      [placedAs({ _tag: 'Clear', roughness: 0, ior: 1.5 }, -1), placedAs(TracedScene.matte, -2)],
+    );
+
+    const anything = TracedScene.trace(flat, [0, 0, 0], [0, 0, -1], 100);
+    const opaque = TracedScene.trace(flat, [0, 0, 0], [0, 0, -1], 100, 'Opaque');
+
+    expect(Option.map(anything, ({ distance }) => distance)).toEqual(
+      Option.some(expect.closeTo(1, 6)),
+    );
+    expect(Option.map(opaque, ({ distance }) => distance)).toEqual(
+      Option.some(expect.closeTo(2, 6)),
+    );
+  });
+
+  it('passes by a surface nearer its start than it is told, the surface it left, and meets one however near when told so', () => {
+    const flat = TracedScene.flatten([pane], [placedAs(TracedScene.matte, -0.00005)]);
+
+    expect(Option.isNone(TracedScene.trace(flat, [0, 0, 0], [0, 0, -1], 1))).toBe(true);
+    expect(Option.isSome(TracedScene.trace(flat, [0, 0, 0], [0, 0, -1], 1, 'Anything', 1e-7))).toBe(
+      true,
+    );
+  });
 });

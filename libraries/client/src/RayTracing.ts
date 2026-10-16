@@ -10,7 +10,7 @@ import { Option } from 'effect';
  *
  * Tracing through the scene, it shadows the direct light too: from every surface drawn, a ray to every light that Three.js does not shadow with a shadow map, and what casts a shadow in its way, as Three.js marks a mesh that casts one, keeps that light from the surface. A level's torches stay on their side of the rock this way, with no map drawn for them.
  *
- * The light and the reflections are noisy from a few rays a pixel, and steadiest with temporal antialiasing, which blends the frames together.
+ * The light and the reflections are noisy from a few rays a pixel. Traced through the scene, the light is added up over the frames, each pixel's to what the frames before found where it was then, and what moved away from it let go of, so it stands still with any antialiasing; the reflections, and the light traced through the screen, are steadiest with temporal antialiasing, which blends the frames together.
  */
 export type RayTracing = Screen | Scene;
 

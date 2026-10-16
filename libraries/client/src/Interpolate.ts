@@ -1,8 +1,8 @@
-import { Angle } from '@egonitida/core';
+import { Angle, Quaternion } from '@egonitida/core';
 import { Option, Schema, SchemaAST } from 'effect';
 
 /**
- * Where a value lies between two others, for drawing between two states. It is read off the value's schema, the way the editor's Details panel is: numbers move in a straight line, structs and tuples move field by field, a number annotated `interpolate: 'angle'` turns the short way round, and anything annotated `interpolate: 'previous'` holds the previous value until the later one is reached.
+ * Where a value lies between two others, for drawing between two states. It is read off the value's schema, the way the editor's Details panel is: numbers move in a straight line, structs and tuples move field by field, a number annotated `interpolate: 'angle'` turns the short way round, a quaternion annotated `interpolate: 'turn'` turns the short way round too, of length one all the way, and anything annotated `interpolate: 'previous'` holds the previous value until the later one is reached.
  *
  * The value moves in its canonical JSON form, and the value between is decoded by the same schema, so its type is proven rather than claimed. Two modes of a tagged union, or an option and its absence, never blend: the earlier holds until the later is reached. A value that cannot lie between two others, such as a whole number, a boolean, or a choice, fails to decode in between and stays at the earlier value until the later one is reached.
  */
@@ -11,9 +11,9 @@ declare module 'effect/Schema' {
   namespace Annotations {
     interface Annotations {
       /**
-       * How a value moves from one to the next: an angle turns the short way round; previous holds the previous value until the later one is reached, for a number that is really a choice, such as a stage.
+       * How a value moves from one to the next: an angle turns the short way round; a turn, a quaternion, turns the short way round at an even rate, as slerp turns it; previous holds the previous value until the later one is reached, for a number that is really a choice, such as a stage.
        */
-      readonly interpolate?: 'angle' | 'previous' | undefined;
+      readonly interpolate?: 'angle' | 'turn' | 'previous' | undefined;
     }
   }
 }
@@ -21,11 +21,20 @@ declare module 'effect/Schema' {
 const howOf = (ast: SchemaAST.AST | undefined) =>
   ast === undefined ? undefined : SchemaAST.resolve(ast)?.interpolate;
 
+/** Whether `value` is a quaternion, as it is encoded. */
+const isTurn = (value: unknown): value is Quaternion.Quaternion =>
+  typeof value === 'object' &&
+  value !== null &&
+  ['x', 'y', 'z', 'w'].every((key) => typeof Reflect.get(value, key) === 'number');
+
 /** `a` moved toward `b` by `t`, in encoded form, following the schema's nodes where it has them. */
 const move = (ast: SchemaAST.AST | undefined, a: unknown, b: unknown, t: number): unknown => {
   const how = howOf(ast);
   if (how === 'previous') {
     return a;
+  }
+  if (how === 'turn' && isTurn(a) && isTurn(b)) {
+    return Quaternion.slerp(a, b, t);
   }
   if (typeof a === 'number' && typeof b === 'number') {
     return how === 'angle' ? a + Angle.turn(a, b) * t : a + (b - a) * t;

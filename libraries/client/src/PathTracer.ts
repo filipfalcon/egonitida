@@ -1,6 +1,9 @@
 import { Option } from 'effect';
 import * as Three from 'three/webgpu';
+import * as Clearcoat from '#src/Clearcoat.ts';
 import * as HairScattering from '#src/HairScattering.ts';
+import * as Sheen from '#src/Sheen.ts';
+import * as Subsurface from '#src/Subsurface.ts';
 import * as SurfaceScattering from '#src/SurfaceScattering.ts';
 import * as TracedScene from '#src/TracedScene.ts';
 
@@ -180,14 +183,216 @@ const fibreAt = (flat: TracedScene.Flat, base: number, along: Point, normal: Poi
   };
 };
 
+/** How much of the light falling on a sheen from everywhere it sends back, as `Sheen.albedos` works it out, once. */
+const ALBEDOS = Sheen.albedos();
+
+/** `sent` over how likely the way it was sent was, nothing where it was not likely at all. */
+const overLikely = (sent: Colour, likely: number): Colour =>
+  likely > 0 ? [sent[0] / likely, sent[1] / likely, sent[2] / likely] : [0, 0, 0];
+
 /**
- * How much light reaches `origin` from the way `direction`, of length one, through `flat` lit by `lighting`, along one path whose bounces `random` chooses: what each surface met gives off, each sun it sees, as each surface scatters light, a shining one as `SurfaceScattering` has it, something matte as Lambert has it, hair as `HairScattering` has it, and the sky where the path leaves the scene, each carried back as much as the surfaces between send it on. From the fourth bounce a path fades as likely as it is dark, what remains of it carried on as much brighter, so no light is lost on average.
+ * What something clear placed at `base` among `flat`'s, tinted `colour`, met at `point`, facing `normal`, does with light come the way `way`: shines it back as a surface not metal does, as rough as it is, or, as often, lets through what its shine does not send back, tinted by its colour, on the way it came, as through a thin pane. The light it adds, each sun's off its shine, what it carries on by, and where it goes on from, and which way.
+ */
+const throughClear = (
+  flat: TracedScene.Flat,
+  base: number,
+  colour: Colour,
+  point: Point,
+  normal: Point,
+  way: Point,
+  lighting: Lighting,
+  random: () => number,
+): {
+  readonly light: Colour;
+  readonly carried: Colour;
+  readonly from: Point;
+  readonly way: Point;
+} => {
+  const light = [0, 0, 0];
+  const frame = frameAbout(normal);
+  const seen = frame.local([-way[0], -way[1], -way[2]]);
+  const shine = SurfaceScattering.prepare({
+    colour: [0, 0, 0],
+    roughness: flat.placed[base + 21] ?? 0,
+    metalness: 0,
+  });
+  const at: Point = [
+    point[0] + normal[0] * AWAY,
+    point[1] + normal[1] * AWAY,
+    point[2] + normal[2] * AWAY,
+  ];
+  for (const sun of lighting.suns) {
+    if (
+      sun.toward[0] * normal[0] + sun.toward[1] * normal[1] + sun.toward[2] * normal[2] <= 0 ||
+      Option.isSome(TracedScene.trace(flat, at, sun.toward, FAR, 'Casting'))
+    ) {
+      continue;
+    }
+    const sent = SurfaceScattering.scattered(shine, seen, frame.local(sun.toward));
+    for (let part = 0; part < 3; part++) {
+      light[part] = (light[part] ?? 0) + (sent[part] ?? 0) * (sun.irradiance[part] ?? 0);
+    }
+  }
+  const lit: Colour = [light[0] ?? 0, light[1] ?? 0, light[2] ?? 0];
+  // Shone back as often as its shine sends back where it is seen, carrying as much more for it as that is rare; let through the rest of the time, carrying what its shine does not send back over how likely that was, its colour.
+  const reflects = shineOf(seen[2]);
+  if (random() < reflects) {
+    const chosen = SurfaceScattering.sample(shine, seen, [random(), random(), random()]);
+    return {
+      light: lit,
+      carried: [
+        chosen.carried[0] / reflects,
+        chosen.carried[1] / reflects,
+        chosen.carried[2] / reflects,
+      ],
+      from: at,
+      way: frame.world(chosen.way),
+    };
+  }
+  return {
+    light: lit,
+    carried: [colour[0], colour[1], colour[2]],
+    from: [point[0] - normal[0] * AWAY, point[1] - normal[1] * AWAY, point[2] - normal[2] * AWAY],
+    way,
+  };
+};
+
+/** How wide the sun looks, as the angle from its middle to its edge, in radians: half a degree across. */
+export const SUN_RADIUS = 0.00465;
+
+/** A way toward a point of a sun's disc, the sun toward `toward`, of length one, the point chosen as evenly over the disc as `first` and `second`, from 0 to 1, choose it. */
+export const towardSun = (toward: Point, first: number, second: number): Point => {
+  const cosine = 1 - first * (1 - Math.cos(SUN_RADIUS));
+  const sine = Math.sqrt(Math.max(1 - cosine * cosine, 0));
+  const turn = 2 * Math.PI * second;
+  const frame = frameAbout(toward);
+  return frame.world([sine * Math.cos(turn), sine * Math.sin(turn), cosine]);
+};
+
+/** How much light skin shines back or lets in reflects off its surface, facing what sees it at `cosine`, as Schlick has it for what is not metal. */
+const shineOf = (cosine: number) => 0.04 + 0.96 * (1 - Math.max(Math.min(cosine, 1), 0)) ** 5;
+
+/**
+ * What skin placed at `base` among `flat`'s, of `colour`, met at `point`, facing `normal`, does with light come the way `way`: shines it back as a surface not metal does, or, as often, lets in what its shine does not send back and walks it under it as `Subsurface` does, as far as the skin says each colour goes, until it leaves through a surface again, as a matte surface lets light out, lit there by each sun it sees. The light it adds, each sun's, what it carries on by, and where it goes on from, and which way; nothing where the walk was given up.
+ */
+const throughSkin = (
+  flat: TracedScene.Flat,
+  base: number,
+  colour: Colour,
+  point: Point,
+  normal: Point,
+  way: Point,
+  lighting: Lighting,
+  random: () => number,
+): {
+  readonly light: Colour;
+  readonly carried: Colour;
+  readonly next: { readonly from: Point; readonly way: Point } | undefined;
+} => {
+  const light = [0, 0, 0];
+  const frame = frameAbout(normal);
+  const seen = frame.local([-way[0], -way[1], -way[2]]);
+  const shine = SurfaceScattering.prepare({
+    colour: [0, 0, 0],
+    roughness: flat.placed[base + 21] ?? 1,
+    metalness: 0,
+  });
+  const at: Point = [
+    point[0] + normal[0] * AWAY,
+    point[1] + normal[1] * AWAY,
+    point[2] + normal[2] * AWAY,
+  ];
+  for (const sun of lighting.suns) {
+    if (
+      sun.toward[0] * normal[0] + sun.toward[1] * normal[1] + sun.toward[2] * normal[2] <= 0 ||
+      Option.isSome(TracedScene.trace(flat, at, sun.toward, FAR, 'Casting'))
+    ) {
+      continue;
+    }
+    const sent = SurfaceScattering.scattered(shine, seen, frame.local(sun.toward));
+    for (let part = 0; part < 3; part++) {
+      light[part] = (light[part] ?? 0) + (sent[part] ?? 0) * (sun.irradiance[part] ?? 0);
+    }
+  }
+  const lit: Colour = [light[0] ?? 0, light[1] ?? 0, light[2] ?? 0];
+  // Shone back or let in, each as likely as the other, each carrying twice as much for it.
+  if (random() < 0.5) {
+    const chosen = SurfaceScattering.sample(shine, seen, [random(), random(), random()]);
+    return {
+      light: lit,
+      carried: [chosen.carried[0] * 2, chosen.carried[1] * 2, chosen.carried[2] * 2],
+      next: { from: at, way: frame.world(chosen.way) },
+    };
+  }
+  const medium = Subsurface.mediumOf(colour, [
+    flat.placed[base + 22] ?? 0,
+    flat.placed[base + 23] ?? 0,
+    flat.placed[base + 34] ?? 0,
+  ]);
+  const into = 2 * (1 - shineOf(seen[2]));
+  let carried: Subsurface.Colour = [into, into, into];
+  let inside: Point = [
+    point[0] - normal[0] * AWAY,
+    point[1] - normal[1] * AWAY,
+    point[2] - normal[2] * AWAY,
+  ];
+  let walking = scattered([-normal[0], -normal[1], -normal[2]], random);
+  for (let step = 0; step < Subsurface.STEPS; step++) {
+    const along = Subsurface.distanceOf(medium, carried, random(), random());
+    const met = Option.getOrUndefined(
+      TracedScene.trace(flat, inside, walking, along, 'Anything', Subsurface.NEAREST),
+    );
+    if (met !== undefined) {
+      carried = Subsurface.leaving(medium, carried, met.distance);
+      // Out through the surface it met, which faces back in, where the walk came from.
+      const outward: Point = [-met.normal[0], -met.normal[1], -met.normal[2]];
+      const out: Point = [
+        inside[0] + walking[0] * met.distance + outward[0] * AWAY,
+        inside[1] + walking[1] * met.distance + outward[1] * AWAY,
+        inside[2] + walking[2] * met.distance + outward[2] * AWAY,
+      ];
+      const leavingLight = [...lit];
+      for (const sun of lighting.suns) {
+        const cosine =
+          sun.toward[0] * outward[0] + sun.toward[1] * outward[1] + sun.toward[2] * outward[2];
+        if (
+          cosine <= 0 ||
+          Option.isSome(TracedScene.trace(flat, out, sun.toward, FAR, 'Casting'))
+        ) {
+          continue;
+        }
+        for (let part = 0; part < 3; part++) {
+          leavingLight[part] =
+            (leavingLight[part] ?? 0) +
+            ((carried[part] ?? 0) * cosine * (sun.irradiance[part] ?? 0)) / Math.PI;
+        }
+      }
+      return {
+        light: [leavingLight[0] ?? 0, leavingLight[1] ?? 0, leavingLight[2] ?? 0],
+        carried,
+        next: { from: out, way: scattered(outward, random) },
+      };
+    }
+    inside = [
+      inside[0] + walking[0] * along,
+      inside[1] + walking[1] * along,
+      inside[2] + walking[2] * along,
+    ];
+    carried = Subsurface.scatteredAt(medium, carried, along);
+    const [x, y, z] = Subsurface.anyWay(random(), random());
+    walking = [x, y, z];
+  }
+  return { light: lit, carried: [0, 0, 0], next: undefined };
+};
+
+/**
+ * How much light reaches `origin` from the way `direction`, of length one, through `flat` lit by `given`, each sun as wide as the sun is, along one path whose bounces `random` chooses: what each surface met gives off, each sun it sees, as each surface scatters light, a shining one as `SurfaceScattering` has it, something matte as Lambert has it, skin as `Subsurface` walks light under it, what is clear as a thin pane, hair as `HairScattering` has it, and the sky where the path leaves the scene, each carried back as much as the surfaces between send it on. From the fourth bounce a path fades as likely as it is dark, what remains of it carried on as much brighter, so no light is lost on average.
  */
 export const radiance = (
   flat: TracedScene.Flat,
   origin: Point,
   direction: Point,
-  lighting: Lighting,
+  given: Lighting,
   random: () => number,
 ): Colour => {
   const light = [0, 0, 0];
@@ -195,6 +400,14 @@ export const radiance = (
   let from = origin;
   let way = direction;
   for (let bounce = 0; bounce < BOUNCES; bounce++) {
+    // Each sun seen this bounce from a point of its disc chosen anew, so what a shadow hides of it hides only so much.
+    const lighting: Lighting = {
+      ...given,
+      suns: given.suns.map((sun) => ({
+        ...sun,
+        toward: towardSun(sun.toward, random(), random()),
+      })),
+    };
     const hit = Option.getOrUndefined(TracedScene.trace(flat, from, way, FAR));
     if (hit === undefined) {
       const sky = skyAt(lighting, way);
@@ -269,6 +482,38 @@ export const radiance = (
     for (let part = 0; part < 3; part++) {
       light[part] = (light[part] ?? 0) + (carried[part] ?? 0) * (glow[part] ?? 0);
     }
+    if ((flat.placed[base + 20] ?? 0) === 4) {
+      const passed = throughClear(flat, base, colour, point, normal, way, lighting, random);
+      for (let part = 0; part < 3; part++) {
+        light[part] = (light[part] ?? 0) + (carried[part] ?? 0) * (passed.light[part] ?? 0);
+        carried[part] = (carried[part] ?? 0) * (passed.carried[part] ?? 0);
+      }
+      from = passed.from;
+      way = passed.way;
+      continue;
+    }
+    if ((flat.placed[base + 20] ?? 0) === 3) {
+      const walked = throughSkin(flat, base, colour, point, normal, way, lighting, random);
+      for (let part = 0; part < 3; part++) {
+        light[part] = (light[part] ?? 0) + (carried[part] ?? 0) * (walked.light[part] ?? 0);
+        carried[part] = (carried[part] ?? 0) * (walked.carried[part] ?? 0);
+      }
+      if (walked.next === undefined) {
+        break;
+      }
+      if (bounce >= FADING) {
+        const keep = Math.min(Math.max(carried[0] ?? 0, carried[1] ?? 0, carried[2] ?? 0), 1);
+        if (random() >= keep) {
+          break;
+        }
+        for (let part = 0; part < 3; part++) {
+          carried[part] = (carried[part] ?? 0) / keep;
+        }
+      }
+      from = walked.next.from;
+      way = walked.next.way;
+      continue;
+    }
     // A surface shines as Three's standard material does; something matte, as Lambert has it.
     const shining = (flat.placed[base + 20] ?? 0) === 0;
     const frame = frameAbout(normal);
@@ -278,6 +523,27 @@ export const radiance = (
       metalness: shining ? (flat.placed[base + 22] ?? 0) : 0,
     });
     const seen = frame.local([-way[0], -way[1], -way[2]]);
+    // The sheen over it, as `Sheen` has it, if it has one.
+    const sheenColour: Colour = [
+      flat.placed[base + 36] ?? 0,
+      flat.placed[base + 37] ?? 0,
+      flat.placed[base + 38] ?? 0,
+    ];
+    // Tinted as it is painted, its colour a share of the surface's own here.
+    const sheenPainted = (flat.placed[base + 42] ?? 0) > 0.5;
+    const sheen: Sheen.Layer | undefined =
+      Math.max(...sheenColour) > 0
+        ? {
+            colour: sheenPainted
+              ? [sheenColour[0] * colour[0], sheenColour[1] * colour[1], sheenColour[2] * colour[2]]
+              : sheenColour,
+            roughness: flat.placed[base + 39] ?? 1,
+          }
+        : undefined;
+    // The clear coat over that, as `Clearcoat` has it, if it has one.
+    const strength = flat.placed[base + 40] ?? 0;
+    const coat: Clearcoat.Coat | undefined =
+      strength > 0 ? { strength, roughness: flat.placed[base + 41] ?? 1 } : undefined;
     for (const sun of lighting.suns) {
       if (
         sun.toward[0] * normal[0] + sun.toward[1] * normal[1] + sun.toward[2] * normal[2] <= 0 ||
@@ -286,31 +552,72 @@ export const radiance = (
         continue;
       }
       const lit = frame.local(sun.toward);
-      const sent: Colour = shining
+      const under: Colour = shining
         ? SurfaceScattering.scattered(surface, seen, lit)
         : [
             (colour[0] * lit[2]) / Math.PI,
             (colour[1] * lit[2]) / Math.PI,
             (colour[2] * lit[2]) / Math.PI,
           ];
+      const sheened = sheen === undefined ? under : Sheen.layered(under, sheen, seen, lit, ALBEDOS);
+      const sent = coat === undefined ? sheened : Clearcoat.layered(sheened, coat, seen, lit);
       for (let part = 0; part < 3; part++) {
         light[part] =
           (light[part] ?? 0) +
           (carried[part] ?? 0) * (sent[part] ?? 0) * (sun.irradiance[part] ?? 0);
       }
     }
-    if (shining) {
-      const chosen = SurfaceScattering.sample(surface, seen, [random(), random(), random()]);
+    if (coat !== undefined && random() < Clearcoat.chance(coat, seen)) {
+      // Off its coat, as often as the coat reflects where it is seen: what is under it, followed the rest of the time, carries what it would bare.
+      const chosen = Clearcoat.sample(coat, seen, [random(), random(), random()]);
       for (let part = 0; part < 3; part++) {
         carried[part] = (carried[part] ?? 0) * (chosen.carried[part] ?? 0);
       }
       way = frame.world(chosen.way);
-    } else {
-      // Scattered as a matte surface scatters light: its cosine and the chance of choosing it cancel, leaving its colour.
+    } else if (shining) {
+      const chosen = SurfaceScattering.sample(surface, seen, [random(), random(), random()]);
+      // Under a sheen, what the way chosen carries is the sheen's and what is under it dimmed, over how likely it was.
+      const sent =
+        sheen === undefined
+          ? chosen.carried
+          : overLikely(
+              Sheen.layered(
+                SurfaceScattering.scattered(surface, seen, chosen.way),
+                sheen,
+                seen,
+                chosen.way,
+                ALBEDOS,
+              ),
+              SurfaceScattering.likelihood(surface, seen, chosen.way),
+            );
       for (let part = 0; part < 3; part++) {
-        carried[part] = (carried[part] ?? 0) * (colour[part] ?? 0);
+        carried[part] = (carried[part] ?? 0) * (sent[part] ?? 0);
       }
+      way = frame.world(chosen.way);
+    } else {
       way = scattered(normal, random);
+      // Scattered as a matte surface scatters light: its cosine and the chance of choosing it cancel, leaving its colour.
+      const out = frame.local(way);
+      const sent =
+        sheen === undefined
+          ? colour
+          : overLikely(
+              Sheen.layered(
+                [
+                  (colour[0] * out[2]) / Math.PI,
+                  (colour[1] * out[2]) / Math.PI,
+                  (colour[2] * out[2]) / Math.PI,
+                ],
+                sheen,
+                seen,
+                out,
+                ALBEDOS,
+              ),
+              out[2] / Math.PI,
+            );
+      for (let part = 0; part < 3; part++) {
+        carried[part] = (carried[part] ?? 0) * (sent[part] ?? 0);
+      }
     }
     if (bounce >= FADING) {
       // A path carrying more than it met, as one off a shine may, never fades.

@@ -316,6 +316,8 @@ export const make = (renderer: Three.WebGPURenderer, device: SceneTracer.OnDevic
         posing.influences.array.set(mesh.morphTargetInfluences ?? [0]);
         posing.influences.needsUpdate = true;
         if (mesh instanceof Three.SkinnedMesh) {
+          // Its bones as they stand this frame, not as the renderer last drew them.
+          mesh.skeleton.update();
           const { boneMatrices } = mesh.skeleton;
           if (boneMatrices !== null) {
             posing.bones.array.set(boneMatrices);

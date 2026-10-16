@@ -2,6 +2,8 @@ import { describe, expect, it } from '@effect/vitest';
 import { Option } from 'effect';
 import * as Three from 'three/webgpu';
 import * as Photo from '#src/Photo.ts';
+import * as Viewport from '#src/Viewport.ts';
+import * as Look from '#src/Look.ts';
 
 /** Where `uv` lies in the `index`th picture, as `placings` moves it. */
 const placedAt = (placings: Float32Array, index: number, uv: readonly [number, number]) => {
@@ -39,6 +41,21 @@ describe('Photo.placingsOf', () => {
   });
 });
 
+describe('Photo.sideOf', () => {
+  const picture = (width: number, height: number) =>
+    new Three.DataTexture(new Uint8Array(width * height * 4), width, height);
+
+  it('lays pictures as large as the largest of them, so none is drawn smaller than it was made', () => {
+    expect(Photo.sideOf([picture(512, 512), picture(2048, 2048), picture(1024, 1024)])).toBe(2048);
+    expect(Photo.sideOf([picture(2048, 1024)])).toBe(2048);
+  });
+
+  it('lays them no larger than the graphics device is asked to hold, and one texel where there are none', () => {
+    expect(Photo.sideOf([picture(8192, 8192)])).toBe(Photo.MOST_PICTURE);
+    expect(Photo.sideOf([])).toBe(1);
+  });
+});
+
 describe('Photo.developingOf', () => {
   it('develops a photograph as the renderer puts out its frames, its noise left as it is and never done, unless told otherwise', () => {
     const renderer = { toneMapping: Three.NoToneMapping, toneMappingExposure: 1.5 };
@@ -48,19 +65,54 @@ describe('Photo.developingOf', () => {
       exposure: 1.5,
       denoised: false,
       samples: Option.none(),
+      lens: Option.none(),
+      bloom: Option.none(),
+      balance: new Three.Matrix3(),
+      look: Option.none(),
     });
     expect(Photo.developingOf(renderer, { toneMapping: Three.NeutralToneMapping })).toEqual({
       toneMapping: Three.NeutralToneMapping,
       exposure: 1.5,
       denoised: false,
       samples: Option.none(),
+      lens: Option.none(),
+      bloom: Option.none(),
+      balance: new Three.Matrix3(),
+      look: Option.none(),
     });
-    expect(Photo.developingOf(renderer, { exposure: 2, denoised: true, samples: 64 })).toEqual({
+    const lens: Photo.Lens = { fNumber: 2.8, focus: () => 3 };
+    const glow = Viewport.bloom();
+    expect(
+      Photo.developingOf(renderer, { exposure: 2, denoised: true, samples: 64, lens, bloom: glow }),
+    ).toEqual({
       toneMapping: Three.NoToneMapping,
       exposure: 2,
       denoised: true,
       samples: Option.some(64),
+      lens: Option.some(lens),
+      bloom: Option.some(glow),
+      balance: new Three.Matrix3(),
+      look: Option.none(),
     });
+  });
+
+  it('balances a photograph’s white as the viewport balances it as it is taken, never after', () => {
+    const renderer = { toneMapping: Three.NoToneMapping, toneMappingExposure: 1 };
+    const balance = new Three.Matrix3().set(1.2, 0, 0, 0, 1, 0, 0, 0, 0.8);
+
+    const developing = Photo.developingOf(renderer, {}, balance);
+    balance.set(1, 0, 0, 0, 1, 0, 0, 0, 1);
+
+    expect(developing.balance.elements[0]).toBeCloseTo(1.2, 6);
+    expect(developing.balance.elements[8]).toBeCloseTo(0.8, 6);
+  });
+
+  it('grades a photograph with the look the viewport grades its frames with', () => {
+    const renderer = { toneMapping: Three.AgXToneMapping, toneMappingExposure: 1 };
+
+    expect(
+      Photo.developingOf(renderer, {}, new Three.Matrix3(), Option.some(Look.punchy)).look,
+    ).toEqual(Option.some(Look.punchy));
   });
 });
 
@@ -91,6 +143,16 @@ describe('Photo.batched', () => {
   });
 });
 
+describe('Photo.apertureOf', () => {
+  it('opens a lens as wide as its focal length over its f-number, half of it each side, in metres', () => {
+    const camera = new Three.PerspectiveCamera();
+    camera.setFocalLength(50);
+
+    expect(Photo.apertureOf(camera, 2)).toBeCloseTo(0.0125, 6);
+    expect(Photo.apertureOf(camera, 8)).toBeCloseTo(0.003125, 6);
+  });
+});
+
 describe('Photo.viewOf', () => {
   it('moves as its camera moves, turns, or changes its lens, and not otherwise', () => {
     const camera = new Three.PerspectiveCamera(50, 1.5, 0.1, 100);
@@ -117,6 +179,14 @@ describe('Photo.viewOf', () => {
     expect(Photo.moved(seen, moved)).toBe(true);
     expect(Photo.moved(seen, turned)).toBe(true);
     expect(Photo.moved(seen, zoomed)).toBe(true);
+  });
+
+  it('is not moved by its camera worked out anew to the same place, its numbers apart only in their last bits', () => {
+    const seen = [-1, 0, 0, 0, 0, 0.9393727128473789, 0.34289780745545134, 0];
+    const same = [-1, 0, 0, 0, 0, 0.9393727128473789, 0.3428978074554514, 0];
+
+    expect(Photo.moved(seen, same)).toBe(false);
+    expect(Photo.moved(seen, [...same.slice(0, 6), 0.3429, 0])).toBe(true);
   });
 
   it('is not moved by its camera shifted less than a pixel, as temporal antialiasing shifts it every frame', () => {

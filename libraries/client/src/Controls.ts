@@ -30,12 +30,13 @@ export interface Stick {
   readonly deadZone: DeadZone;
 }
 
-/** A control worked as a button: by a pad's buttons, keys, or mouse buttons, any of them; a pad's held once pressed as far as `heldAt`. */
+/** A control worked as a button: by a pad's buttons, keys, or mouse buttons, any of them; a pad's read as nothing while pressed no further than `rests`, so a resting trigger's drift presses nothing, and the rest of its travel stretched to a full press; held once pressed as far as `heldAt`. */
 export interface Button {
   readonly _tag: 'Button';
   readonly pad: ReadonlyArray<Devices.PadButton>;
   readonly key: ReadonlyArray<string>;
   readonly mouse: ReadonlyArray<number>;
+  readonly rests: number;
   readonly heldAt: number;
 }
 
@@ -68,17 +69,19 @@ export const stick = (bound: {
   deadZone: bound.deadZone ?? DEAD_ZONE,
 });
 
-/** A control worked as a button, by `pad`'s buttons, a `key`, or a `mouse` button; a pad's held once pressed as far as `heldAt`, halfway unless given, as a trigger may be wanted held sooner. */
+/** A control worked as a button, by `pad`'s buttons, a `key`, or a `mouse` button; a pad's nothing while it rests within `rests`, a little drift unless given, and held once pressed as far as `heldAt`, halfway unless given, as a trigger may be wanted held sooner. */
 export const button = (bound: {
   readonly pad?: Some<Devices.PadButton>;
   readonly key?: Some<string>;
   readonly mouse?: Some<number>;
+  readonly rests?: number;
   readonly heldAt?: number;
 }): Button => ({
   _tag: 'Button',
   pad: all(bound.pad, (value): value is Devices.PadButton => typeof value === 'string'),
   key: all(bound.key, isString),
   mouse: all(bound.mouse, isNumber),
+  rests: bound.rests ?? RESTING,
   heldAt: bound.heldAt ?? PRESSED,
 });
 
@@ -120,6 +123,8 @@ export interface Read<Bindings extends Readonly<Record<string, Binding>>> {
 const DEAD_ZONE: DeadZone = { inner: 0.15, outer: 1 };
 /** How far a pad's button must be pressed to count as held, unless its binding says. */
 const PRESSED = 0.5;
+/** How far a pad's button may read pressed as it rests and still count as nothing, unless its binding says: a worn trigger reads a little pressed untouched. */
+const RESTING = 0.05;
 
 const still: Direction = { x: 0, y: 0 };
 
@@ -197,9 +202,11 @@ export const read = <Bindings extends Readonly<Record<string, Binding>>>(
         .reduce(longer, still);
       sticks.set(name, longer(fromKeys, fromPads));
     } else {
-      const onPad = binding.pad
+      const pressed = binding.pad
         .flatMap((bound) => devices.pads.map((pad) => pad.buttons[bound]))
         .reduce((most, value) => Math.max(most, value), 0);
+      // Nothing within where it rests, the rest of its travel stretched to a full press.
+      const onPad = pressed <= binding.rests ? 0 : (pressed - binding.rests) / (1 - binding.rests);
       const onKey = binding.key.some((key) => devices.keys.has(key));
       const onMouse = binding.mouse.some((bound) => devices.mouse.buttons.has(bound));
       const value = onKey || onMouse ? 1 : onPad;

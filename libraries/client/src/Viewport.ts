@@ -1,6 +1,7 @@
 import { Data, Deferred, Effect, Option, PubSub, Queue, type Scope, Stream } from 'effect';
 import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
+import { bloom as bloomOf } from 'three/addons/tsl/display/BloomNode.js';
 import { motionBlur as blurredBy } from 'three/addons/tsl/display/MotionBlur.js';
 import { smaa } from 'three/addons/tsl/display/SMAANode.js';
 import SSAAPassNode from 'three/addons/tsl/display/SSAAPassNode.js';
@@ -9,8 +10,21 @@ import { ssr } from 'three/addons/tsl/display/SSRNode.js';
 import { taau } from 'three/addons/tsl/display/TAAUNode.js';
 import { traa } from 'three/addons/tsl/display/TRAANode.js';
 import {
+  Fn,
+  Loop,
   builtinAOContext,
   diffuseColor,
+  dot,
+  exp,
+  float,
+  ivec2,
+  log2,
+  max,
+  renderOutput,
+  texture,
+  toneMappingExposure,
+  uniform,
+  vec3,
   int,
   metalness,
   roughness,
@@ -29,8 +43,11 @@ import {
 } from 'three/tsl';
 import * as Three from 'three/webgpu';
 import * as Antialiasing from '#src/Antialiasing.ts';
+import * as Exposure from '#src/Exposure.ts';
+import * as Look from '#src/Look.ts';
 import type * as RayTracing from '#src/RayTracing.ts';
 import * as SceneTracer from '#src/SceneTracer.ts';
+import * as WhiteBalance from '#src/WhiteBalance.ts';
 
 /**
  * A game's state drawn onto a canvas by a `WebGPURenderer`: a scene to put views' objects in, a camera, and a loop that runs at every frame the display shows. It lives in the browser only.
@@ -44,6 +61,10 @@ export interface Viewport {
   readonly renderer: Three.WebGPURenderer;
   readonly scene: Three.Scene;
   readonly camera: Three.PerspectiveCamera;
+  /** The white balance the picture is shown with now, as a matrix turning each linear colour before it is mapped to the screen's, which a photograph takes as it starts: none unless metered. */
+  readonly balance: Three.Matrix3;
+  /** The look the picture is graded with within AgX, if any, which a photograph is graded with too: none unless told. */
+  readonly look: Option.Option<Look.Look>;
   /** Every click on the canvas from now on, as a point of the screen, from -1 to 1 across it and up it. */
   readonly clicks: Stream.Stream<{ readonly x: number; readonly y: number }>;
   /** Every time from now on the canvas is fitted anew, to a new size or a screen of another density: blank after it until drawn again, so a frame that leaves the picture as it was, such as one paused, draws it once more. */
@@ -165,13 +186,31 @@ export const motionBlur = (told: Partial<MotionBlur> = {}): MotionBlur => ({
   samples: Math.min(Math.max(Math.round(told.samples ?? 12), 2), 32),
 });
 
-/** A viewport drawing into a picture, from which the screen's is made at the end: with ambient occlusion, ray tracing, and motion blur, if given, and antialiased as told, not at all unless told otherwise. What blends over what is behind it blends in the picture's linear colours. */
+/** Bloom: what is brighter than `threshold`, white being one, glows about itself, as light scattered in a lens and an eye glows about a bright light: as strong as `strength`, from none, and spreading as far as `radius`, from none to all it may. */
+export interface Bloom {
+  readonly strength: number;
+  readonly radius: number;
+  readonly threshold: number;
+}
+
+/** Bloom as told, the rest as a lens glows: a tenth as strong as what glows, about what is brighter than white, half as far as it may spread. */
+export const bloom = (told: Partial<Bloom> = {}): Bloom => ({
+  strength: Math.max(told.strength ?? 0.1, 0),
+  radius: Math.min(Math.max(told.radius ?? 0.5, 0), 1),
+  threshold: Math.max(told.threshold ?? 1, 0),
+});
+
+/** A viewport drawing into a picture, from which the screen's is made at the end: with ambient occlusion, ray tracing, bloom, and motion blur, if given, antialiased as told, not at all unless told otherwise, exposed as Three.js's exposure says unless metered, as `Exposure` meters it, Three.js's exposure then set as the metering comes to, its white unbalanced unless balanced as `WhiteBalance` balances it, on a grey card about the middle of the frame, and its colours mapped to the screen's as Three.js's tone mapping maps them, unless graded by a look, when they are mapped by AgX graded so, as `Look` maps them. What blends over what is behind it blends in the picture's linear colours. */
 export interface Pictured {
   readonly output?: 'Picture';
   readonly occlusion?: Option.Option<Occlusion>;
   readonly rayTracing?: Option.Option<RayTracing.RayTracing>;
   readonly motionBlur?: Option.Option<MotionBlur>;
+  readonly bloom?: Option.Option<Bloom>;
   readonly antialiasing?: Antialiasing.Antialiasing;
+  readonly exposure?: Option.Option<Exposure.Metered>;
+  readonly whiteBalance?: Option.Option<WhiteBalance.Metered>;
+  readonly look?: Option.Option<Look.Look>;
 }
 
 /** A viewport drawing straight onto the screen, each shader putting its colours in the screen's as it draws, with no picture in between: cheaper, and what blends over what is behind it blends in the screen's colours, as WebGL's renderer has it. With no picture, nothing is drawn through passes after it: it is antialiased by the renderer alone, if told to. */
@@ -194,10 +233,14 @@ export type Drawing =
       readonly occlusion: Option.Option<Occlusion>;
       readonly rayTracing: Option.Option<RayTracing.RayTracing>;
       readonly motionBlur: Option.Option<MotionBlur>;
+      readonly bloom: Option.Option<Bloom>;
       readonly antialiasing: Antialiasing.Antialiasing;
+      readonly exposure: Option.Option<Exposure.Metered>;
+      readonly whiteBalance: Option.Option<WhiteBalance.Metered>;
+      readonly look: Option.Option<Look.Look>;
     };
 
-/** How a viewport told `options` draws: the renderer draws alone unless ambient occlusion, ray tracing, motion blur, or antialiasing needs a pass. */
+/** How a viewport told `options` draws: the renderer draws alone unless ambient occlusion, ray tracing, motion blur, bloom, antialiasing, metering its exposure or white balance, or a look needs a pass. */
 export const drawingOf = (options: Options): Drawing => {
   if (options.output === 'Direct') {
     const antialiasing = options.antialiasing ?? Antialiasing.none;
@@ -206,13 +249,31 @@ export const drawingOf = (options: Options): Drawing => {
   const occlusion = options.occlusion ?? Option.none();
   const rayTracing = options.rayTracing ?? Option.none();
   const motionBlur = options.motionBlur ?? Option.none();
+  const bloomed = options.bloom ?? Option.none();
   const antialiasing = options.antialiasing ?? Antialiasing.none;
+  const exposure = options.exposure ?? Option.none();
+  const whiteBalance = options.whiteBalance ?? Option.none();
+  const look = options.look ?? Option.none();
   return Option.isNone(occlusion) &&
     Option.isNone(rayTracing) &&
     Option.isNone(motionBlur) &&
+    Option.isNone(bloomed) &&
+    Option.isNone(exposure) &&
+    Option.isNone(whiteBalance) &&
+    Option.isNone(look) &&
     (antialiasing._tag === 'None' || antialiasing._tag === 'Multisample')
     ? { _tag: 'Alone', multisampled: Antialiasing.multisampled(antialiasing) }
-    : { _tag: 'Passes', occlusion, rayTracing, motionBlur, antialiasing };
+    : {
+        _tag: 'Passes',
+        occlusion,
+        rayTracing,
+        motionBlur,
+        bloom: bloomed,
+        antialiasing,
+        exposure,
+        whiteBalance,
+        look,
+      };
 };
 
 /** How many pixels a viewport told `options` draws for each of a screen of `screen` pixels a point. */
@@ -233,7 +294,7 @@ interface Held {
   readonly dispose: () => void;
 }
 
-/** The ambient occlusion of `scene` seen from `camera`, as `told`, worked out at `resolution`, a share of the canvas's, and blended over the frames when `temporal`: first the scene's depth and its normals alone, from which the occlusion is worked out and then smoothed. Everything it is drawn with is given to `hold`. */
+/** The ambient occlusion of `scene` seen from `camera`, as `told`, worked out at `resolution`, a share of the canvas's, and blended over the frames when `temporal`: first the scene's depth and its normals alone, from which the occlusion is worked out and then smoothed: a picture of how much of the ambient light reaches each surface, in red. Everything it is drawn with is given to `hold`. */
 const occlusionOf = (
   scene: Three.Scene,
   camera: Three.PerspectiveCamera,
@@ -259,7 +320,7 @@ const occlusionOf = (
   const smoothed = hold(
     denoise(shade.getTextureNode(), shapes.getTextureNode('depth'), normals, camera),
   );
-  return hold(rtt(smoothed)).sample(screenUV).r;
+  return hold(rtt(smoothed));
 };
 
 /** A supersampling pass that draws with its context, as every other pass does, which Three's leaves out: the ambient occlusion among it. */
@@ -290,12 +351,14 @@ const supersampled = (scene: Three.Scene, camera: Three.PerspectiveCamera, sampl
 /** How far Three's screen-space indirect light, which sums what each of its steps finds, is scaled for a strength of 1: as bright as the scene's own tracing finds it. */
 const SCREEN_LIGHT = 4;
 
-/** The indirect light and reflections of `scene` from `camera`, traced as `told`, from what `drawn` drew, and what is done each frame before the passes draw. Everything it is drawn with is given to `hold`. */
+/** The indirect light and reflections of `scene` from `camera`, traced by `renderer` as `told`, from what `drawn` drew, and what is done each frame before the passes draw. Everything it is drawn with is given to `hold`. */
 const tracedOf = (
+  renderer: Three.WebGPURenderer,
   scene: Three.Scene,
   camera: Three.PerspectiveCamera,
   told: RayTracing.RayTracing,
   drawn: Three.PassNode,
+  kept: (at: Three.Node<'vec2'>) => Three.Node<'float'>,
   temporal: boolean,
   hold: <A extends Held>(held: A) => A,
 ): {
@@ -344,20 +407,26 @@ const tracedOf = (
     };
   }
   const tracing = SceneTracer.tracing(
+    renderer,
     scene,
     camera,
-    { picture, depth, normal, surfaces: normals, diffuse },
+    {
+      picture,
+      depth,
+      normal,
+      surfaces: normals,
+      diffuse,
+      velocity: drawn.getTextureNode('velocity'),
+      kept,
+    },
     told,
   );
   hold(tracing);
   return {
-    // Traced from a ray or two a pixel, the light is noisy: it is smoothed along the surfaces it lies on, never across an edge between them, its colour and how much reaches each surface alike.
+    // Traced through the scene, the light comes steadied over the frames and smoothed.
     light: Option.map(tracing.light, (traced) => {
-      const gi = hold(rtt(hold(denoise(traced, depth, surfaces, camera)))).sample(screenUV);
-      const reaching = hold(rtt(hold(denoise(vec4(traced.a), depth, surfaces, camera)))).sample(
-        screenUV,
-      );
-      return { gi: gi.rgb, reaching: reaching.r };
+      const steady = traced.getTextureNode();
+      return { gi: steady.rgb, reaching: steady.a };
     }),
     reflections: tracing.reflections,
     shadows: tracing.shadows,
@@ -365,7 +434,212 @@ const tracedOf = (
   };
 };
 
-/** The passes `scene` is drawn through from `camera`, with ambient occlusion, ray tracing, and motion blur if given, and antialiased as `antialiasing` asks; let go of with the scope. */
+/** Whether ray tracing `rayTracing` follows where each pixel moved since the frame before: tracing through the scene does, to steady its light over the frames. */
+const tracedOverTime = (rayTracing: Option.Option<RayTracing.RayTracing>) =>
+  Option.exists(rayTracing, (told) => told._tag === 'Scene');
+
+/** How many texels across and up a frame is added up in for its metering, before they are added up to one. */
+const METERED = 64;
+
+/** How many points across and up each of those texels reads of the frame. */
+const READ = 4;
+
+/**
+ * What `integrand` comes to added up over the middle `reach` of the frame, a share of it across and up, each time `add` is asked: the graphics device reads it at many points, `READ` × `READ` in each of `METERED` × `METERED` texels, adds them into those texels and then into one, and tells the four numbers it comes to without the frame waiting on it; one telling at a time, none while one is under way.
+ */
+const summingOf = (
+  renderer: Three.WebGPURenderer,
+  reach: number,
+  integrand: (at: Three.Node<'vec2'>) => Three.Node<'vec4'>,
+) => {
+  const options = {
+    type: Three.FloatType,
+    depthBuffer: false,
+    minFilter: Three.NearestFilter,
+    magFilter: Three.NearestFilter,
+  };
+  const texels = new Three.RenderTarget(METERED, METERED, options);
+  const whole = new Three.RenderTarget(1, 1, options);
+  const across = reach / (METERED * READ);
+  const adding = new Three.NodeMaterial();
+  adding.fragmentNode = Fn(() => {
+    const middle = screenUV.sub(0.5).mul(reach).add(0.5);
+    const sums = vec4(0).toVar();
+    for (let column = 0; column < READ; column++) {
+      for (let row = 0; row < READ; row++) {
+        sums.addAssign(
+          integrand(
+            middle.add(vec2((column - (READ - 1) / 2) * across, (row - (READ - 1) / 2) * across)),
+          ),
+        );
+      }
+    }
+    return sums;
+  })();
+  const added = texture(texels.texture);
+  const total = new Three.NodeMaterial();
+  total.fragmentNode = Fn(() => {
+    const sums = vec4(0).toVar();
+    Loop(METERED * METERED, ({ i }) => {
+      sums.addAssign(added.load(ivec2(i.mod(METERED), i.div(METERED))));
+    });
+    return sums;
+  })();
+  for (const material of [adding, total]) {
+    material.depthTest = false;
+    material.depthWrite = false;
+    material.toneMapped = false;
+  }
+  const quad = new Three.QuadMesh(adding);
+  // What the renderer is set to while the frame is added up, kept to set it back after.
+  const state = Three.RendererUtils.saveRendererState(renderer);
+  const busy = { reading: false };
+  return {
+    add: (told: (sums: readonly [number, number, number, number]) => void) => {
+      if (busy.reading) {
+        return;
+      }
+      busy.reading = true;
+      Three.RendererUtils.resetRendererState(renderer, state);
+      renderer.setRenderTarget(texels);
+      quad.material = adding;
+      quad.render(renderer);
+      renderer.setRenderTarget(whole);
+      quad.material = total;
+      quad.render(renderer);
+      Three.RendererUtils.restoreRendererState(renderer, state);
+      void renderer.readRenderTargetPixelsAsync(whole, 0, 0, 1, 1).then(
+        (read) => {
+          busy.reading = false;
+          told([read[0] ?? 0, read[1] ?? 0, read[2] ?? 0, read[3] ?? 0]);
+        },
+        () => {
+          busy.reading = false;
+        },
+      );
+    },
+    dispose: () => {
+      texels.dispose();
+      whole.dispose();
+      adding.dispose();
+      total.dispose();
+    },
+  };
+};
+
+/** How long ago `before` was, in seconds, as `performance.now` tells it. */
+const secondsSince = (before: number) => (performance.now() - before) / 1000;
+
+/**
+ * The exposure of what `picture` shows metered as `told`, each time `measure` is asked once a frame: the whole frame added up, each point's brightness in stops weighed as `Exposure.weightAt` weighs it, before the frame's colours are mapped to the screen's, so the exposure never meters itself; and as the graphics device tells what it added up, the exposure comes nearer what `Exposure.targetOf` aims for, as `Exposure.adapted` brings it, and is set as Three.js's exposure, which its tone mapping and a photograph read. The first telling sets it at once.
+ */
+const exposureOf = (
+  renderer: Three.WebGPURenderer,
+  picture: Three.TextureNode,
+  told: Exposure.Metered,
+) => {
+  const shown = texture(picture.value);
+  const summing = summingOf(renderer, 1, (at) => {
+    const brightness = max(
+      dot(shown.sample(at).level(int(0)).rgb, vec3(0.2126, 0.7152, 0.0722)),
+      Exposure.FLOOR,
+    );
+    const away = at.sub(0.5);
+    const weight = float(Exposure.EDGE).add(
+      exp(
+        dot(away, away)
+          .negate()
+          .div(Exposure.SPREAD ** 2),
+      ),
+    );
+    return vec4(weight.mul(log2(brightness)), weight, 0, 0);
+  });
+  const kept: { stops: Option.Option<{ readonly stops: number; readonly at: number }> } = {
+    stops: Option.none(),
+  };
+  return {
+    measure: () =>
+      summing.add(([stops, weights]) => {
+        const target = Exposure.targetOf(Exposure.averageOf({ stops, weights }), told);
+        const now = Option.match(kept.stops, {
+          onNone: () => target,
+          onSome: (before) => Exposure.adapted(before.stops, target, secondsSince(before.at), told),
+        });
+        kept.stops = Option.some({ stops: now, at: performance.now() });
+        renderer.toneMappingExposure = 2 ** now;
+      }),
+    dispose: summing.dispose,
+  };
+};
+
+/**
+ * The white balance of what `picture` shows, its surfaces as `albedo` paints them, as `told`, set into `balance` each time `measure` is asked once a frame: about the middle of the frame, as a grey card held there, the light falling on what is there is read as what it shows over what it is painted, each weighed most in the middle, before the frame's colours are mapped to the screen's; and as the graphics device tells what it read, the balance comes nearer what `WhiteBalance.balanceOf` aims for, as `WhiteBalance.adapted` brings it. Where nothing painted is there, such as the sky, nothing is read. The first telling sets it at once.
+ */
+const whiteBalanceOf = (
+  renderer: Three.WebGPURenderer,
+  picture: Three.TextureNode,
+  albedo: Three.TextureNode,
+  told: WhiteBalance.Metered,
+  balance: Three.Matrix3,
+) => {
+  const shown = texture(picture.value);
+  const painted = texture(albedo.value);
+  const weightAt = (at: Three.Node<'vec2'>) => {
+    const away = at.sub(0.5);
+    return exp(
+      dot(away, away)
+        .negate()
+        .div(told.spot ** 2),
+    );
+  };
+  const reach = Math.min(told.spot * 4, 1);
+  const lit = summingOf(renderer, reach, (at) =>
+    vec4(shown.sample(at).level(int(0)).rgb.mul(weightAt(at)), 0),
+  );
+  const paint = summingOf(renderer, reach, (at) =>
+    vec4(painted.sample(at).level(int(0)).rgb.mul(weightAt(at)), 0),
+  );
+  const kept: {
+    balance: Option.Option<{ readonly balance: WhiteBalance.Balance; readonly at: number }>;
+    shown: Option.Option<readonly [number, number, number, number]>;
+  } = { balance: Option.none(), shown: Option.none() };
+  const settle = (painting: readonly [number, number, number, number]) =>
+    Option.map(kept.shown, (seen) => {
+      kept.shown = Option.none();
+      if (Math.min(painting[0], painting[1], painting[2]) <= 1e-6) {
+        return;
+      }
+      const light: WhiteBalance.Colour = [
+        seen[0] / painting[0],
+        seen[1] / painting[1],
+        seen[2] / painting[2],
+      ];
+      const target = WhiteBalance.balanceOf(light, told);
+      const now = Option.match(kept.balance, {
+        onNone: () => target,
+        onSome: (before) =>
+          WhiteBalance.adapted(before.balance, target, secondsSince(before.at), told),
+      });
+      kept.balance = Option.some({ balance: now, at: performance.now() });
+      const [m0 = 1, m1 = 0, m2 = 0, m3 = 0, m4 = 1, m5 = 0, m6 = 0, m7 = 0, m8 = 1] =
+        WhiteBalance.matrixOf(now);
+      balance.set(m0, m1, m2, m3, m4, m5, m6, m7, m8);
+    });
+  return {
+    measure: () => {
+      lit.add((sums) => {
+        kept.shown = Option.some(sums);
+      });
+      paint.add(settle);
+    },
+    dispose: () => {
+      lit.dispose();
+      paint.dispose();
+    },
+  };
+};
+
+/** The passes `scene` is drawn through from `camera`, with ambient occlusion, ray tracing, bloom, and motion blur if given, antialiased as `antialiasing` asks, and its exposure metered if told; let go of with the scope. */
 const pipelineOf = (
   renderer: Three.WebGPURenderer,
   scene: Three.Scene,
@@ -373,7 +647,12 @@ const pipelineOf = (
   occlusion: Option.Option<Occlusion>,
   rayTracing: Option.Option<RayTracing.RayTracing>,
   motionBlur: Option.Option<MotionBlur>,
+  glow: Option.Option<Bloom>,
   antialiasing: Antialiasing.Antialiasing,
+  exposure: Option.Option<Exposure.Metered>,
+  whiteBalance: Option.Option<WhiteBalance.Metered>,
+  balance: Three.Matrix3,
+  look: Option.Option<Look.Look>,
 ) =>
   Effect.acquireRelease(
     Effect.sync(() => {
@@ -393,32 +672,42 @@ const pipelineOf = (
           : pass(scene, camera, { samples: Antialiasing.multisampled(antialiasing) ? 4 : 0 }),
       );
       drawn.setResolutionScale(drawing.resolution);
-      // Ray tracing reads which way each surface faces, its colour, and how metal and rough it is; blending a frame into the ones before, and smearing what moves, follow where each pixel moved since.
+      // Ray tracing reads which way each surface faces, its colour, and how metal and rough it is; blending a frame into the ones before, adding the light traced through the scene up over the frames, and smearing what moves, follow where each pixel moved since.
       drawn.setMRT(
         mrt({
           output,
-          ...(drawing.temporal || Option.isSome(motionBlur) ? { velocity } : {}),
-          // Two pictures a byte a part: which way each surface faces and how rough it is, and its colour and how metal it is, within what every device lets a pixel write.
+          ...(drawing.temporal || Option.isSome(motionBlur) || tracedOverTime(rayTracing)
+            ? { velocity }
+            : {}),
+          // Two pictures a byte a part: which way each surface faces and how rough it is, and its colour and how metal it is, within what every device lets a pixel write; its colour too for balancing its white, which reads the light on it.
           ...(Option.isSome(rayTracing)
-            ? {
-                normal: vec4(packNormalToRGB(normalView), roughness),
-                diffuse: vec4(diffuseColor.rgb, metalness),
-              }
+            ? { normal: vec4(packNormalToRGB(normalView), roughness) }
+            : {}),
+          ...(Option.isSome(rayTracing) || Option.isSome(whiteBalance)
+            ? { diffuse: vec4(diffuseColor.rgb, metalness) }
             : {}),
         }),
       );
-      if (Option.isSome(rayTracing)) {
-        for (const name of ['normal', 'diffuse']) {
-          drawn.getTexture(name).type = Three.UnsignedByteType;
-        }
+      for (const name of [
+        ...(Option.isSome(rayTracing) ? ['normal'] : []),
+        ...(Option.isSome(rayTracing) || Option.isSome(whiteBalance) ? ['diffuse'] : []),
+      ]) {
+        drawn.getTexture(name).type = Three.UnsignedByteType;
       }
-      if (Option.isSome(occlusion)) {
-        drawn.contextNode = builtinAOContext(
-          occlusionOf(scene, camera, occlusion.value, drawing, hold),
-        );
+      // How much of the ambient light reaches each surface drawn, as its occlusion keeps it.
+      const occluded = Option.map(occlusion, (told) =>
+        occlusionOf(scene, camera, told, drawing, hold),
+      );
+      if (Option.isSome(occluded)) {
+        drawn.contextNode = builtinAOContext(occluded.value.sample(screenUV).r);
       }
+      const kept = (at: Three.Node<'vec2'>): Three.Node<'float'> =>
+        Option.match(occluded, {
+          onNone: () => float(1),
+          onSome: (shade) => shade.sample(at).level(int(0)).r,
+        });
       const traced = Option.map(rayTracing, (told) =>
-        tracedOf(scene, camera, told, drawn, drawing.temporal, hold),
+        tracedOf(renderer, scene, camera, told, drawn, kept, drawing.temporal, hold),
       );
       const picture = drawn.getTextureNode('output');
       // Shadowed from the direct light, lit by what the surfaces cast on one another, the ambient light kept from where it does not reach, and then what they reflect laid over it.
@@ -432,9 +721,10 @@ const pipelineOf = (
           });
           const withLight = Option.match(light, {
             onNone: () => shaded,
+            // What surfaces cast on one another replaces the sky all round they were lit by, so where they are darker it takes from what is shown, never below none.
             onSome: ({ gi, reaching }) =>
               vec4(
-                shaded.rgb.mul(reaching).add(drawn.getTextureNode('diffuse').rgb.mul(gi)),
+                shaded.rgb.mul(reaching).add(drawn.getTextureNode('diffuse').rgb.mul(gi)).max(0),
                 shaded.a,
               ),
           });
@@ -443,7 +733,7 @@ const pipelineOf = (
             rtt(
               Option.match(reflections, {
                 onNone: () => withLight,
-                onSome: (reflected) => vec4(withLight.rgb.add(reflected.rgb), withLight.a),
+                onSome: (reflected) => vec4(withLight.rgb.add(reflected.rgb).max(0), withLight.a),
               }),
             ),
           );
@@ -465,22 +755,66 @@ const pipelineOf = (
           }
         }
       })();
+      // Glowing about what is brighter than white, once the picture is whole and smooth, before its colours are mapped to the screen's.
+      const glowing = Option.match(glow, {
+        onNone: () => shown,
+        onSome: ({ strength, radius, threshold }) => {
+          const whole = shown === lit ? lit : hold(rtt(shown));
+          return whole.add(hold(bloomOf(whole, strength, radius, threshold)));
+        },
+      });
       // Smeared last, once the picture is whole and smooth, along where each pixel moved while the shutter was open: half of how far it moved across the screen, as the screen runs two units across, sampled about where it is now.
       const blurred = Option.match(motionBlur, {
-        onNone: () => shown,
+        onNone: () => glowing,
         onSome: ({ shutter, samples }) =>
           blurredBy(
-            shown === lit ? lit : hold(rtt(shown)),
+            glowing === lit ? lit : hold(rtt(glowing)),
             drawn.getTextureNode('velocity').xy.mul(vec2(0.5, -0.5).mul(shutter)),
             int(samples),
           ),
       });
-      const pipeline = hold(new Three.RenderPipeline(renderer, blurred));
+      // Its white balanced last, as a camera balances it, before its colours are mapped to the screen's.
+      const balanced = Option.match(whiteBalance, {
+        onNone: () => blurred,
+        onSome: () => {
+          const whole = new Three.ConvertNode<'vec4'>(blurred, 'vec4');
+          return vec4(uniform(balance).mul(whole.rgb), whole.a);
+        },
+      });
+      const pipeline = hold(new Three.RenderPipeline(renderer, balanced));
+      // Graded by a look, its colours are mapped to the screen's by AgX graded so, as Three.js's exposure says, and then put out in the screen's colour space, as Three.js puts out the rest.
+      Option.map(look, (graded) => {
+        const whole = new Three.ConvertNode<'vec4'>(balanced, 'vec4');
+        pipeline.outputNode = renderOutput(
+          vec4(
+            Look.agxNode(
+              whole.rgb,
+              new Three.ConvertNode<'float'>(toneMappingExposure, 'float'),
+              graded,
+            ),
+            whole.a,
+          ),
+          Three.NoToneMapping,
+        );
+        pipeline.outputColorTransform = false;
+      });
       const before = Option.match(traced, { onNone: () => () => {}, onSome: (it) => it.before });
+      // Metered on the picture as lit, before it glows, smears, or is mapped to the screen's colours.
+      const metering = [
+        ...Option.toArray(Option.map(exposure, (told) => hold(exposureOf(renderer, lit, told)))),
+        ...Option.toArray(
+          Option.map(whiteBalance, (told) =>
+            hold(whiteBalanceOf(renderer, lit, drawn.getTextureNode('diffuse'), told, balance)),
+          ),
+        ),
+      ];
       return {
         render: () => {
           before();
           pipeline.render();
+          for (const { measure } of metering) {
+            measure();
+          }
         },
         held,
       };
@@ -534,6 +868,7 @@ export const make = (
     );
     const scene = new Three.Scene();
     const camera = new Three.PerspectiveCamera();
+    const balance = new Three.Matrix3();
     const draw = yield* (() => {
       switch (drawing._tag) {
         case 'Alone':
@@ -555,7 +890,12 @@ export const make = (
               drawing.occlusion,
               drawing.rayTracing,
               drawing.motionBlur,
+              drawing.bloom,
               drawing.antialiasing,
+              drawing.exposure,
+              drawing.whiteBalance,
+              balance,
+              drawing.look,
             ),
             (pipeline) => pipeline.render,
           );
@@ -678,6 +1018,8 @@ export const make = (
       renderer,
       scene,
       camera,
+      balance,
+      look: drawing._tag === 'Passes' ? drawing.look : Option.none(),
       clicks,
       fitted: Stream.fromPubSub(refits),
       render,

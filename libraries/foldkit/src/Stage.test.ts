@@ -107,6 +107,8 @@ const played = Effect.gen(function* () {
     renderer: new Three.WebGPURenderer(),
     scene,
     camera,
+    balance: new Three.Matrix3(),
+    look: Option.none(),
     clicks: Stream.fromQueue(clicked),
     fitted: Stream.empty,
     render,

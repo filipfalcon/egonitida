@@ -1,4 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
+import { Quaternion } from '@egonitida/core';
 import { Option, Schema } from 'effect';
 import * as Interpolate from '#src/Interpolate.ts';
 
@@ -45,6 +46,17 @@ describe('Interpolate', () => {
 
     expect(pose.x).toBe(1);
     expect(Math.cos(pose.facing)).toBeCloseTo(-1);
+  });
+
+  it('turns a quaternion annotated as a turn the short way round, of length one all the way', () => {
+    const turn = Quaternion.Quaternion.annotate({ interpolate: 'turn' });
+    const quarter = Quaternion.about({ x: 0, y: 1, z: 0 }, Math.PI / 2);
+
+    const half = Interpolate.between(turn, Quaternion.identity, quarter, 0.5);
+
+    const eighth = Quaternion.about({ x: 0, y: 1, z: 0 }, Math.PI / 4);
+    expect(Math.abs(Quaternion.dot(half, eighth))).toBeCloseTo(1, 6);
+    expect(Math.hypot(half.x, half.y, half.z, half.w)).toBeCloseTo(1, 6);
   });
 
   it('keeps a value that cannot lie between, such as a whole number, at the earlier one', () => {

@@ -82,6 +82,18 @@ describe('Denoising.denoised', () => {
     expect(after).toBeLessThan(before / 10);
   });
 
+  it('smooths into its neighbours a pixel whose few paths all came back dark, as their noise says it may be', () => {
+    const image = wall({ lit: () => 0.5, noise: 0.5 });
+    // Its paths all lost under the skin, say: no light, and none of it straying.
+    const dark = (height / 2) * width + width / 2;
+    image.radiance.fill(0, dark * 3, dark * 3 + 3);
+    image.variance[dark] = 0;
+
+    const smooth = Denoising.denoised(image);
+
+    expect(smooth[dark * 3] ?? 0).toBeGreaterThan(0.4);
+  });
+
   it('keeps the picture painted on a wall sharp, smoothing only the light on it', () => {
     const checks = (x: number, y: number) => (((x >> 2) + (y >> 2)) % 2 === 0 ? 0.9 : 0.1);
     const image = wall({ lit: () => 0.5, albedo: checks, noise: 0.3 });

@@ -2,8 +2,11 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Effect, Option } from 'effect';
 import * as Antialiasing from '#src/Antialiasing.ts';
+import * as Exposure from '#src/Exposure.ts';
+import * as Look from '#src/Look.ts';
 import * as RayTracing from '#src/RayTracing.ts';
 import * as Viewport from '#src/Viewport.ts';
+import * as WhiteBalance from '#src/WhiteBalance.ts';
 
 describe('Viewport.secondsBetween', () => {
   it('is nothing at the first frame', () => {
@@ -79,6 +82,21 @@ describe('Viewport.motionBlur', () => {
   });
 });
 
+describe('Viewport.bloom', () => {
+  it('glows about what is brighter than white, a tenth as strong, half as far as it may, unless told otherwise', () => {
+    expect(Viewport.bloom()).toEqual({ strength: 0.1, radius: 0.5, threshold: 1 });
+  });
+
+  it('never glows less than none, nor spreads less than none or more than all it may', () => {
+    expect(Viewport.bloom({ strength: -1, radius: -1, threshold: -1 })).toEqual({
+      strength: 0,
+      radius: 0,
+      threshold: 0,
+    });
+    expect(Viewport.bloom({ radius: 3 }).radius).toBe(1);
+  });
+});
+
 describe('Viewport.drawingOf', () => {
   it('has the renderer draw alone, one sample a pixel, unless told otherwise, as bare Three.js does', () => {
     expect(Viewport.drawingOf({})).toEqual({ _tag: 'Alone', multisampled: false });
@@ -97,7 +115,11 @@ describe('Viewport.drawingOf', () => {
       occlusion: Option.none(),
       rayTracing: Option.none(),
       motionBlur: Option.none(),
+      bloom: Option.none(),
       antialiasing: Antialiasing.morphological,
+      exposure: Option.none(),
+      whiteBalance: Option.none(),
+      look: Option.none(),
     });
     expect(Viewport.drawingOf({ occlusion: Option.some(Viewport.occlusion()) })._tag).toBe(
       'Passes',
@@ -110,11 +132,30 @@ describe('Viewport.drawingOf', () => {
       occlusion: Option.none(),
       rayTracing: Option.some(RayTracing.scene()),
       motionBlur: Option.none(),
+      bloom: Option.none(),
       antialiasing: Antialiasing.none,
+      exposure: Option.none(),
+      whiteBalance: Option.none(),
+      look: Option.none(),
     });
     expect(Viewport.drawingOf({ rayTracing: Option.some(RayTracing.screen()) })._tag).toBe(
       'Passes',
     );
+  });
+
+  it('draws through passes to meter its exposure or balance its white', () => {
+    expect(Viewport.drawingOf({ exposure: Option.some(Exposure.metered()) })._tag).toBe('Passes');
+    expect(Viewport.drawingOf({ whiteBalance: Option.some(WhiteBalance.metered()) })._tag).toBe(
+      'Passes',
+    );
+  });
+
+  it('draws through passes to grade its colours with a look', () => {
+    expect(Viewport.drawingOf({ look: Option.some(Look.punchy) })._tag).toBe('Passes');
+  });
+
+  it('draws through passes for bloom', () => {
+    expect(Viewport.drawingOf({ bloom: Option.some(Viewport.bloom()) })._tag).toBe('Passes');
   });
 
   it('draws through passes for motion blur', () => {
@@ -123,7 +164,11 @@ describe('Viewport.drawingOf', () => {
       occlusion: Option.none(),
       rayTracing: Option.none(),
       motionBlur: Option.some(Viewport.motionBlur()),
+      bloom: Option.none(),
       antialiasing: Antialiasing.none,
+      exposure: Option.none(),
+      whiteBalance: Option.none(),
+      look: Option.none(),
     });
   });
 

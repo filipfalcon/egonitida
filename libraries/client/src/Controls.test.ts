@@ -128,8 +128,26 @@ describe('controls', () => {
       Controls.start(triggers),
     );
 
-    expect(halfway.values.button('fire')).toEqual({ held: false, pressed: false, value: 0.4 });
-    expect(halfway.values.button('aim')).toEqual({ held: true, pressed: true, value: 0.4 });
+    const fire = halfway.values.button('fire');
+    const aim = halfway.values.button('aim');
+    // Past where a resting trigger drifts, the rest of its travel stretched to a full press.
+    expect([fire.held, fire.pressed, aim.held, aim.pressed]).toEqual([false, false, true, true]);
+    expect(fire.value).toBeCloseTo((0.4 - 0.05) / 0.95, 6);
+    expect(aim.value).toBeCloseTo((0.4 - 0.05) / 0.95, 6);
+  });
+
+  it('ignore a pad button’s drift as it rests, as a worn trigger reads a little pressed untouched, and read a full press as a full press', () => {
+    const triggers = { lift: Controls.button({ pad: 'RightTrigger' }) };
+    const at = (pressed: number) =>
+      Controls.read(
+        triggers,
+        onPad({ buttons: { ...Devices.idlePad.buttons, RightTrigger: pressed } }),
+        Controls.start(triggers),
+      ).values.button('lift').value;
+
+    expect(at(0.03)).toBe(0);
+    expect(at(1)).toBeCloseTo(1, 6);
+    expect(at(0.525)).toBeCloseTo(0.5, 6);
   });
 
   it('take a dead zone of a stick from its binding, stretching the rest to its outer edge', () => {
