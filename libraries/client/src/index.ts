@@ -34,4 +34,5 @@ export * as Tab from '#src/Tab.ts';
 export * as Timeline from '#src/Timeline.ts';
 export * as View from '#src/View.ts';
 export * as Viewport from '#src/Viewport.ts';
+export * as Wearing from '#src/Wearing.ts';
 export * as WhiteBalance from '#src/WhiteBalance.ts';
