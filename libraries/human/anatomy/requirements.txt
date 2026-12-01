@@ -1,0 +1,4 @@
+nibabel
+numpy
+scikit-image
+scipy

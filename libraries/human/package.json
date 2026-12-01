@@ -1,0 +1,20 @@
+{
+  "name": "@egonitida/human",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "imports": {
+    "#package.json": "./package.json",
+    "#src/*": "./src/*.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@egonitida/core": "*"
+  },
+  "devDependencies": {
+    "@egonitida/vite-plugin": "*",
+    "effect": "4.1.6"
+  }
+}
