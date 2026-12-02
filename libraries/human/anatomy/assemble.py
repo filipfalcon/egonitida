@@ -29,9 +29,9 @@ def holds(ages, age):
     return int(low) <= age and (ages.endswith('+') or age <= int(high))
 
 
-if __name__ == '__main__':
-    shapes, medians, out, sex, build, age = sys.argv[1:7]
-    age, build = int(age), '' if sys.argv[5] == 'any' else build
+def assembled(shapes, medians, sex, build, age):
+    """Each structure's vertices in mm from L1, toward the right, the front and up, and its triangles; and the names of
+    those left out. `build` is `''` for any."""
     found = {}
     for row in csv.DictReader(open(medians)):
         if row['source'] == 'ct' and row['measure'].startswith('from_L1_') and row['sex'] == sex and row['build'] in (build, '') and holds(row['ages'], age):
@@ -74,6 +74,11 @@ if __name__ == '__main__':
         turn, scale, middle = similar(points, moved)
         socket = scale * (sockets[f'{hip}.socket'] - points.mean(0)) @ turn.T + middle
         placed[structure] = (vertices - head) @ fragment @ turn.T + socket, faces
+    return placed, left
+
+
+def written(out, placed):
+    """`placed`, vertices in mm toward the right, the front and up, as an OBJ in metres, Y up and facing +Z."""
     lines, offset = [], 1
     for structure, (vertices, faces) in placed.items():
         x, y, z = vertices.T / 1000
@@ -82,4 +87,10 @@ if __name__ == '__main__':
         lines += [f'f {a} {b} {c}' for a, b, c in faces + offset]
         offset += len(x)
     open(out, 'w').write('\n'.join(lines) + '\n')
+
+
+if __name__ == '__main__':
+    shapes, medians, out, sex, build, age = sys.argv[1:7]
+    placed, left = assembled(shapes, medians, sex, '' if build == 'any' else build, int(age))
+    written(out, placed)
     print(f'written {out}; left out: {", ".join(left) or "none"}')

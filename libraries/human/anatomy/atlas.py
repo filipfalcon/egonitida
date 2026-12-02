@@ -41,12 +41,13 @@ class Atlas:
         length = struct.unpack('<I', data[12:16])[0]
         self.gltf = json.loads(data[20:20 + length])
         self.binary = data[28 + length:]
-        self.places = {}
+        self.places, self.nodes = {}, {}
         stack = [(node, np.eye(4)) for node in self.gltf['scenes'][0]['nodes']]
         while stack:
             index, above = stack.pop()
             node = self.gltf['nodes'][index]
             matrix = above @ local(node)
+            self.nodes[node.get('name', str(index))] = matrix
             if 'mesh' in node: self.places[self.gltf['meshes'][node['mesh']]['name']] = (node['mesh'], matrix)
             stack += [(child, matrix) for child in node.get('children', ())]
 
@@ -69,7 +70,21 @@ class Atlas:
             triangles.append(faces + sum(len(v) for v in vertices))
             vertices.append(points)
         points = np.concatenate(vertices) @ matrix[:3, :3].T + matrix[:3, 3]
-        return np.stack([-points[:, 0], points[:, 2], points[:, 1]], 1) * 1000, np.concatenate(triangles)
+        return turned_to_medians(points), np.concatenate(triangles)
+
+    def attribute(self, name, attribute):
+        """The vertex attribute `attribute` of the mesh called `name`, in the order `part` gives its vertices."""
+        return np.concatenate([self.read(primitive['attributes'][attribute])
+                               for primitive in self.gltf['meshes'][self.places[name][0]]['primitives']])
+
+    def joint(self, name):
+        """Where the node called `name` stands, in the medians' axes."""
+        return turned_to_medians(self.nodes[name][:3, 3][None])[0]
+
+    def joints(self, name):
+        """The names of the bones the mesh called `name` is skinned to, in the order its `JOINTS_0` counts them."""
+        node = next(node for node in self.gltf['nodes'] if node.get('mesh') == self.places[name][0])
+        return [self.gltf['nodes'][index]['name'] for index in self.gltf['skins'][node['skin']]['joints']]
 
     def named(self, pattern):
         """The names of the parts `pattern` finds, the atlas's `VH_F_` or `VH_M_` left off."""
@@ -124,6 +139,11 @@ def smoothed(vertices, triangles, count):
         for step in (0.5, -0.53):
             vertices = vertices + step * (near @ vertices - vertices)
     return vertices
+
+
+def turned_to_medians(points):
+    """glTF's points, in metres, Y up and facing +Z, in mm toward the right, the front and up."""
+    return np.stack([-points[:, 0], points[:, 2], points[:, 1]], 1) * 1000
 
 
 def similar(a, b):
