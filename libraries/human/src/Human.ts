@@ -86,6 +86,9 @@ export const SHAPES = [
 /** The key on the woman's `Body` alone: the man's chest is as flat as made. */
 export const WOMAN_SHAPES = ['breasts-decr'] as const;
 
+/** The keys on the woman's `Body` when she is built from the anatomy's figures (`figures` in the settings): slim, slim and full in the hips, and curvy. */
+export const FIGURES = ['figure-slim', 'figure-thick', 'figure-curvy'] as const;
+
 /** The keys on `Penis`. */
 export const PENIS_SHAPES = ['penis-decr', 'penis-incr'] as const;
 
@@ -131,6 +134,7 @@ export const FACE_UNITS = [
 export type Key =
   | (typeof SHAPES)[number]
   | (typeof WOMAN_SHAPES)[number]
+  | (typeof FIGURES)[number]
   | (typeof PENIS_SHAPES)[number]
   | `face-${(typeof FACE_UNITS)[number]}`;
 

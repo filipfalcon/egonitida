@@ -152,9 +152,11 @@ def profile(body, x=0.0007):
     return at
 
 
-def spine_curve(body, hip_z, H):
+def spine_curve(body, hip_z, H, column=None):
     """Her column as a curve from the lumbosacral disc to the atlanto-occipital joint, through the middle of her
-    vertebral bodies: lumbar ones 40 % of her depth in from her back, thoracic ones 30 %, the neck by its lordosis."""
+    vertebral bodies: lumbar ones 40 % of her depth in from her back, thoracic ones 30 %, the neck by its lordosis.
+    Given `column`, heights and how deep under her back's skin the anatomy puts her vertebral bodies there, the
+    lumbar and thoracic ones lie that deep instead."""
     at = profile(body)
     ao = atlanto_occipital(body)
     l5s1_z = hip_z + 0.095    # the sacral promontory, about 9.5 cm above the hip joints' line
@@ -164,9 +166,10 @@ def spine_curve(body, hip_z, H):
         front, back = at(z)
         t = smooth((z - (l5s1_z + 0.12)) / 0.1)   # lumbar to thoracic between L2 and T11
         f = 0.40 * (1 - t) + 0.30 * t
-        pts.append(np.array([0.0, back - f * (back - front), z]))
+        deep = f * (back - front) if column is None else np.interp(z, *column)
+        pts.append(np.array([0.0, back - deep, z]))
     front, back = at(c7t1_z)
-    c7t1 = np.array([0.0, back - 0.38 * (back - front), c7t1_z])
+    c7t1 = np.array([0.0, back - (0.38 * (back - front) if column is None else np.interp(c7t1_z, *column)), c7t1_z])
     pts[-1] = c7t1
     # the neck: the lordosis from C7/T1 to the atlas, its vertebral bodies about 4.8 cm in from the back of her neck
     mid_z = c7t1_z + 0.45 * (ao[2] - c7t1_z)
@@ -189,10 +192,10 @@ def along(pts, arc, s):
     return pts[k] + (pts[k + 1] - pts[k]) * np.clip(t, 0, 1)
 
 
-def spine_joints(body, hip_z, H):
+def spine_joints(body, hip_z, H, column=None):
     """Where each trunk bone's joint stands: at the middle of the levels it stands for, by the column's proportions,
     the lumbar and thoracic ones from the lumbosacral disc to C7/T1, the neck's from C7/T1 to the atlas."""
-    pts, arc, i_c7 = spine_curve(body, hip_z, H)
+    pts, arc, i_c7 = spine_curve(body, hip_z, H, column)
     discs = disc_positions()
     c7 = discs['C7/T1']
     out = {}
@@ -264,13 +267,15 @@ def shoulder_top(body, x, y):
 
 
 # ---------------------------------------------------------------- the plan
-def plan(body, mass=58.0, sex='female'):
-    """Every joint's place and frame, and its data, from her mesh as made. Left side first; the right mirrors it."""
+def plan(body, mass=58.0, sex='female', column=None, inward=0.0):
+    """Every joint's place and frame, and its data, from her mesh as made. Left side first; the right mirrors it.
+    `column` is how deep the anatomy puts her vertebral bodies (`spine_curve`), and `inward` how far, in metres, it
+    puts her hip joints nearer the midline than MakeHuman's."""
     J = body.J
     H = body.P[:, 2].max() - body.P[:, 2].min()
     j = lambda n: body.j(n)
     hip = j('joint-l-upper-leg')
-    spine, curve = spine_joints(body, hip[2], H)
+    spine, curve = spine_joints(body, hip[2], H, column)
     notch = sternal_notch(body)
     ear_l, ear_r = ears(body)
     ear = (ear_l + mirror(ear_r)) / 2
@@ -296,7 +301,7 @@ def plan(body, mass=58.0, sex='female'):
         S = (lambda p: np.asarray(p, float)) if s > 0 else mirror
         L = lambda n: j(f'joint-l-{n}')
         # leg
-        hp = L('upper-leg')
+        hp = L('upper-leg') - np.array([np.sign(L('upper-leg')[0]) * inward, 0, 0])
         kn = knee(body, 1.0)
         an = ankle(body, 1.0)
         ball_ = L('foot-1').copy(); ball_[2] = max(ball_[2], 0.015)    # the metatarsal heads' centres, 1.5 cm up

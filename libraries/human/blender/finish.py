@@ -61,14 +61,14 @@ def pubic(style, up, top, foot, length, seed=5):
     other = np.cross(lean, side)
     long = length * rng.uniform(0.7, 1.0, count)
     turns, radius, phase = rng.uniform(0.8, 1.8, count), long * 0.12, rng.uniform(0, 2 * math.pi, count)
-    S = np.zeros((count, PUBIC_POINTS, 3))
+    paths = np.zeros((count, PUBIC_POINTS, 3))
     for k, t in enumerate(np.linspace(0, 1, PUBIC_POINTS)):
         angle = phase + t * turns * 2 * math.pi
         curl = (np.cos(angle) - np.cos(phase))[:, None] * side + (np.sin(angle) - np.sin(phase))[:, None] * other
-        S[:, k] = root + lean * (long * t)[:, None] + curl * (radius * t)[:, None] + nrm * 0.0003
+        paths[:, k] = root + lean * (long * t)[:, None] + curl * (radius * t)[:, None] + nrm * 0.0003
     chosen = hair.farthest(root, max(40, count // 60), rng)
-    G = np.array([hair.resample(S[k], PUBIC_GUIDE_POINTS) for k in chosen])
-    strands_, guides_, groom = hair.make(S, np.array(['scalp'] * count), rng.random(count), G, np.array(['scalp'] * len(G)), rng,
+    G = np.array([hair.resample(paths[k], PUBIC_GUIDE_POINTS) for k in chosen])
+    strands_, guides_, groom = hair.make(paths, np.array(['scalp'] * count), rng.random(count), G, np.array(['scalp'] * len(G)), rng,
                                          shading=PUBIC_SHADING, skin_from=body, widths=(90e-6, 50e-6))
     for o in (strands_, guides_): on_rig(o)
     rename(strands_, f'PubicStrands-{style}'); rename(guides_, f'PubicGuides-{style}'); rename(groom, f'PubicGroom-{style}')

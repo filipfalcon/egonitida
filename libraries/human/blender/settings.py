@@ -62,6 +62,10 @@ def defaults(sex):
             'pain': {'mouth-retraction': 0.6, 'eye-left-slit': 0.8, 'eye-right-slit': 0.8, 'eyebrows-left-down': 0.8, 'eyebrows-right-down': 0.8, 'nose-compression': 0.6},
             'blink': {'eye-left-closure': 1.0, 'eye-right-closure': 1.0},
         },
+        # A folder holding `<sex>.figures.npz`, which `anatomy/inside.py` writes from the anatomy's medians: the body as
+        # made becomes its `fit` figure, with the column and the hips where the anatomy puts them, and every other
+        # figure there a key `figure-<name>`. None: the body as MakeHuman makes it.
+        figures=None,
         # The breast sizes the renders photograph, as the keys that make each.
         breasts={'flat': {'breasts-decr': 1.0}, 'small': {'breasts-decr': 0.5}, 'medium': {}, 'large': {'breasts-incr': 0.75}} if woman else
                 {'flat': {}, 'small': {'breasts-incr': 0.3}, 'medium': {'breasts-incr': 0.55}, 'large': {'breasts-incr': 0.85}},

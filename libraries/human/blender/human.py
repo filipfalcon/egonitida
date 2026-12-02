@@ -176,13 +176,46 @@ key('penis-decr', detail('genitals/penis-length-decr', 'genitals/penis-circ-decr
 key('penis-incr', detail('genitals/penis-length-incr', 'genitals/penis-circ-incr', 'genitals/penis-testicles-incr', weight=0.6), 'penis-length, -circ and -testicles incr at 0.6')
 for unit in FACE_UNITS:
     key(f'face-{unit}', detail(f'expression/units/caucasian/{unit}'), f'expression unit {unit}')
+
+
+def figures():
+    """The figures `anatomy/inside.py` shaped round the anatomy, each as it moves this body's points, by the nearest
+    point of the skin it shaped; MakeHuman's joint cubes stay. None without them."""
+    if not S['figures']: return None
+    from mathutils import kdtree
+    kept = np.load(os.path.join(S['figures'], f'{SEX}.figures.npz'))
+    made = kept['made']
+    tree = kdtree.KDTree(len(made))
+    for i, p in enumerate(made): tree.insert(p, i)
+    tree.balance()
+    nearest = [tree.find(p) for p in BASE]
+    index = np.array([i for _, i, _ in nearest])
+    far = np.array([d for _, _, d in nearest])
+    skin = ~helper_or_cube
+    if far[skin].max() > 1e-3: raise ValueError(f'the figures were shaped from another body: {far[skin].max() * 1000:.1f} mm off')
+    cube = group_weights('JointCubes') > 0.5
+    moved = {name: np.where(cube[:, None], 0.0, kept[name][index] - made[index])
+             for name in kept.files if kept[name].shape == made.shape and name != 'made'}
+    order = np.argsort(kept['column_z'])
+    return moved, (kept['column_z'][order], kept['column_depth'][order]), float(kept['inward'])
+
+
+helper_or_cube = np.maximum(group_weights('HelperGeometry'), group_weights('JointCubes')) > 0.5
+FIGURES = figures()
+if FIGURES:
+    for name, moved in FIGURES[0].items():
+        if name != 'fit': key(f'figure-{name}', moved - FIGURES[0]['fit'], f'made: the {name} figure, shaped round the anatomy')
 log('keys', len(D))
 
 # ---------------------------------------------------------------- the keys on the body, and on what it wears by MakeHuman's own fitting
 TargetService.bake_targets(body)
+if FIGURES:
+    BASE = BASE + FIGURES[0]['fit']
+    body.data.vertices.foreach_set('co', BASE.ravel()); body.data.update()
 body.shape_key_add(name='Basis', from_mix=False)
 for name, delta in D.items():
     k = body.shape_key_add(name=name, from_mix=False); k.data.foreach_set('co', (BASE + delta).ravel()); k.value = 0.0
+for o in assets: ClothesService.fit_clothes_to_human(o, body, set_parent=False)
 asset_base = {o.name: mixed(o) for o in assets}
 asset_keys = {o.name: {} for o in assets}
 for name in D:
@@ -203,7 +236,8 @@ for o in assets:
     log('asset', o.name, len(o.data.vertices), 'verts,', len(asset_keys[o.name]), 'keys')
 
 # Where the joints are in the body, read from the mesh as made, before its helpers go.
-PLAN = anatomy.plan(anatomy.body_from_blender(body), mass=MASS, sex='female' if WOMAN else 'male')
+PLAN = anatomy.plan(anatomy.body_from_blender(body), mass=MASS, sex='female' if WOMAN else 'male',
+                    **(dict(column=FIGURES[1], inward=FIGURES[2]) if FIGURES else {}))
 
 
 def select(o):

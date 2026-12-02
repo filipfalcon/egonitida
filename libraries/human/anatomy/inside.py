@@ -1,6 +1,6 @@
 """One group's anatomy laid into the human's body, and the body's trunk shaped round it, to be looked over.
 
-anatomy/.venv/bin/python anatomy/inside.py <shapes dir> <medians.csv> <profile.csv> <body .glb> <out.obj> <m|f> <build, any, fit, slim, thick or curvy> <age>
+anatomy/.venv/bin/python anatomy/inside.py <shapes dir> <medians.csv> <profile.csv> <body .glb> <out.obj> <m|f> <build, any, fit, slim, thick or curvy> <age> [<figures.npz>]
 
 Puts the group's structures together as `assemble.py` does and lays them onto the body's skeleton, turned, scaled and
 moved as one and then each part as the anchors nearest it: each vertebra's body onto the body's spine at its level,
@@ -14,6 +14,9 @@ muscle of the build with the most of it; `slim`, `thick` and `curvy` are the oth
 estimates it, before and after.
 
 Writes an OBJ as `assemble.py` does, the body's shaped skin with it as `skin`, and the skin as it was beside it.
+Given a figures file, it also keeps there, for `blender/human.py`, the skin as it was (`made`) and as this kind shaped
+it, in Blender's axes, and of `fit` how deep the column lies under the back's skin at each vertebra's height and how
+far each leg moved in. The body read must be one built without figures.
 """
 import csv, os, sys
 
@@ -30,6 +33,7 @@ from anatomy import SEGMENTS, disc_positions
 VERTEBRAE = [f'C{i}' for i in range(1, 8)] + [f'T{i}' for i in range(1, 13)] + [f'L{i}' for i in range(1, 6)]
 COLUMN = ('spine_01', 'spine_02', 'spine_03', 'spine_04', 'neck_01', 'neck_02', 'head')
 ARMS = ('clavicle', 'scapula', 'upperarm', 'lowerarm', 'hand', 'thumb', 'index', 'middle', 'ring', 'pinky')
+LEGS = ('thigh', 'calf', 'foot', 'subtalar', 'ball')
 # How far below the femur's lowest point, in mm, the middle of its condyles is taken from.
 CONDYLES = 40
 # How far in from a clavicle's inner and outer ends, in mm, the middles of its joints are taken from.
@@ -73,13 +77,15 @@ REACH = 50
 # what lies behind the peritoneum stay. Drawn in fully below T12, not at all from T10 up.
 FIT = 0.44
 # Kinds of body made from the groups: the build whose fat lies under the skin, the builds whose muscles are taken (the
-# fullest of each), the waist to height its belly's organs are drawn in to (none: as they lay), and the fat, in mm,
-# laid on below the waist, at the front, the sides and the back, over the hips, the buttocks and the thighs, and round
-# the upper arms. The scans measure fat only down to L5, so that fat is a rough estimate until measurements replace it.
-KINDS = dict(fit=('slight', BUILDS, FIT, (0, 0, 0), 0),
-             slim=('slight', ('slight',), 0.42, (0, 0, 0), 0),
-             thick=('slight', BUILDS, 0.42, (10, 25, 30), 0),
-             curvy=('middling', ('middling', 'heavy'), None, (15, 30, 30), 10))
+# fullest of each), the waist to height its belly's organs are drawn in to (none: as they lay), the build whose fat
+# lies over the hips, the buttocks and the thighs (none: the lean mesh's), and the fat, in mm, round the upper arms.
+# The scans measure fat only down to L5, so the hips' and thighs' is the fat that build has more than the lean one at
+# L5, carried down; the arms' is a rough estimate until measurements replace it.
+KINDS = dict(fit=('slight', BUILDS, FIT, None, 0),
+             slim=('slight', ('slight',), 0.42, None, 0),
+             thick=('slight', BUILDS, 0.42, 'heavy', 0),
+             curvy=('middling', ('middling', 'heavy'), None, 'heavy', 10))
+LOWEST = 'L5'
 VISCERA = ('liver', 'stomach', 'spleen', 'gallbladder', 'pancreas', 'duodenum', 'small_bowel', 'colon', 'urinary_bladder')
 DRAWN, UNDRAWN = 'T12', 'T10'
 
@@ -95,7 +101,21 @@ def vertebral_body(vertices):
     return vertices[vertices[:, 1] > vertices[:, 1].mean()].mean(0)
 
 
-def anchors(placed, body, skin, scalp, fats):
+def narrowed(placed, body):
+    """How far, in mm, each leg's joints move in toward the midline so the hip joints are as far apart as the femurs'
+    heads; never out."""
+    heads = [head(placed[f'femur_{side}'][0])[0] for side in ('left', 'right') if f'femur_{side}' in placed]
+    if len(heads) < 2: return 0
+    return max((abs(body.joint('thigh_l')[0] - body.joint('thigh_r')[0]) - np.linalg.norm(heads[0] - heads[1])) / 2, 0)
+
+
+def leg_joint(body, name, inward):
+    """A leg's joint moved `inward` mm toward the midline."""
+    joint = body.joint(name)
+    return joint - [np.sign(joint[0]) * inward, 0, 0]
+
+
+def anchors(placed, body, skin, scalp, fats, inward):
     """Pairs of points, where each is in the anatomy and where it goes in the body."""
     discs = disc_positions()
     level = {v: np.mean([s for key, s in discs.items() if v in key.split('/')]) for v in VERTEBRAE}
@@ -116,8 +136,9 @@ def anchors(placed, body, skin, scalp, fats):
     for side in ('left', 'right'):
         femur = placed.get(f'femur_{side}')
         if femur is None: continue
-        pairs.append((head(femur[0])[0], body.joint(f'thigh_{side[0]}')))
-        pairs.append((femur[0][femur[0][:, 2] < femur[0][:, 2].min() + CONDYLES].mean(0), body.joint(f'calf_{side[0]}')))
+        pairs.append((head(femur[0])[0], leg_joint(body, f'thigh_{side[0]}', inward)))
+        pairs.append((femur[0][femur[0][:, 2] < femur[0][:, 2].min() + CONDYLES].mean(0),
+                      leg_joint(body, f'calf_{side[0]}', inward)))
     skull = placed['skull'][0]
     top = skull[np.argmax(skull[:, 2])]
     pairs.append((top, skin[np.argmax(skin[:, 2])] - [0, 0, scalp]))
@@ -244,6 +265,11 @@ def padded(skin, triangles, trunk, arms, waist, hips, knees, below, round_arms):
     return skin + smoothed(outward * thickness[:, None], triangles, rounds(skin, triangles, EVEN))
 
 
+def blender(points):
+    """Points in the medians' axes, in mm, as Blender has them: in metres, Z up, the figure facing -Y."""
+    return np.stack([-points[:, 0], -points[:, 1], points[:, 2]], 1) / 1000
+
+
 def fat(medians, sex, build, age):
     """The group's fat under the skin by vertebra and twelfth of the way round, its build's or, lacking it, anyone's."""
     found = {}
@@ -279,7 +305,7 @@ def checked(surface, sex, column, hips):
 if __name__ == '__main__':
     shapes, medians, profile, glb, out, sex, build, age = sys.argv[1:9]
     age, kind = int(age), KINDS.get(build)
-    build, strongest, waisted, below, round_arms = kind or ('' if build == 'any' else build, (), None, (0, 0, 0), 0)
+    build, strongest, waisted, hipped, round_arms = kind or ('' if build == 'any' else build, (), None, None, 0)
     placed, left = assembled(shapes, medians, sex, build, age)
     if kind:
         for strong in strongest:
@@ -302,14 +328,18 @@ if __name__ == '__main__':
     surface = lambda skin: sampled(skin, triangles[(trunk > 0.5)[triangles].all(1)], STEP)
     scalp = next(float(row['median']) for row in csv.DictReader(open(profile)) if row['measure'] == 'scalp_mm')
     fats = fat(medians, sex, build, age)
-    sources, targets = anchors(placed, body, surface(skin), scalp, fat(medians, sex, LEAN, age))
+    inward = narrowed(placed, body)
+    original = skin
+    skin = skin - np.stack([np.sign(skin[:, 0]) * inward * share(LEGS), 0 * skin[:, 0], 0 * skin[:, 0]], 1)
+    print(f'the legs moved {inward:.0f} mm in toward the midline')
+    sources, targets = anchors(placed, body, surface(skin), scalp, fat(medians, sex, LEAN, age), inward)
     counts = np.cumsum([0] + [len(vertices) for vertices, _ in placed.values()])
     everything = bent(np.concatenate([vertices for vertices, _ in placed.values()]), sources, targets)
     placed = {structure: (everything[counts[i]:counts[i + 1]], faces) for i, (structure, (_, faces)) in enumerate(placed.items())}
     held = [v for v in VERTEBRAE if f'vertebrae_{v}' in placed]
     count = len(held)
     hips = (body.joint('thigh_l') + body.joint('thigh_r')) / 2
-    before = skin
+    before = original
     column = dict(zip(held, targets[:count]))
     together = lambda placed: np.concatenate([vertices for vertices, _ in placed.values()])
     reshaped = lambda placed, told=False: shaped(skin, triangles, trunk, breasts, surface(skin), together(placed), column,
@@ -327,6 +357,12 @@ if __name__ == '__main__':
         placed = drawn(placed, column, enough)
         print(f'the belly\'s organs drawn in to {enough:.2f} of how far out they lay')
     skin = reshaped(placed, True)
+    below = (0, 0, 0)
+    if hipped:
+        more, lean = fat(medians, sex, hipped, age), fat(medians, sex, LEAN, age)
+        at = lambda *degrees: np.mean([more[f'fat_{LOWEST}_{d:03d}'] - lean[f'fat_{LOWEST}_{d:03d}'] for d in degrees])
+        below = max(at(0), 0), max(at(90, 270), 0), max(at(180), 0)
+        print(f'hips and thighs: {below[0]:.0f}, {below[1]:.0f} and {below[2]:.0f} mm more fat at the front, sides and back')
     if any(below) or round_arms:
         knees = (body.joint('calf_l')[2] + body.joint('calf_r')[2]) / 2
         skin = padded(skin, triangles, trunk, share(('upperarm',)), column['L3'][2], hips[2], knees, below, round_arms)
@@ -339,3 +375,19 @@ if __name__ == '__main__':
     written(out, dict(placed, skin=(skin, triangles)))
     written(out.replace('.obj', '-before.obj'), dict(skin=(before, triangles)))
     print(f'written {out}; left out: {", ".join(left) or "none"}')
+    if len(sys.argv) > 9:
+        figures = sys.argv[9]
+        kept = dict(np.load(figures)) if os.path.exists(figures) else {}
+        made = blender(original)
+        if 'made' in kept and np.abs(kept['made'] - made).max() > 1e-6:
+            raise ValueError(f'{figures} was made from another body')
+        kept.update(made=made, **{sys.argv[7]: blender(skin)})
+        if sys.argv[7] == 'fit':
+            back = surface(skin)
+            levels = [v for v in held if v[0] != 'C']
+            depth = [column[v][1] - back[(np.abs(back[:, 2] - column[v][2]) <= SLAB) & (np.abs(back[:, 0]) <= MIDLINE), 1].min()
+                     for v in levels]
+            kept.update(column_z=np.array([column[v][2] for v in levels]) / 1000, column_depth=np.array(depth) / 1000,
+                        inward=np.array(inward / 1000))
+        np.savez(figures, **kept)
+        print(f'written {sys.argv[7]} into {figures}')
