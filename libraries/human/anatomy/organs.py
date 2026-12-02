@@ -11,11 +11,21 @@ each, the Visible Human's: a woman of 59 and a man of 38. The medians are of eve
 bent onto it, as `shapes.py` fits its templates. A long bone is seldom whole in a scan, so of it only its turn and its
 size are taken, from what the scans hold of it, and its shape is the atlas's. Every other group of the same sex is the
 fitted solid moved as its median shape differs from the body as made's, near each vertex, so all of a sex's groups have
-the same vertices and triangles and blend into each other. A bone carries the median thickness of its hard outer layer
+the same vertices and triangles and blend into each other. The medians are noisy at a few mm where the atlas is not, so
+each median shape is smoothed over `NOISE` mm before anything is fitted to it, each fit over `RIPPLE` mm after, and
+how far a fit lies from it is measured from it as it was. A bone carries the median thickness of its hard outer layer
 under each vertex.
 
 A structure the atlas lacks, or of a sex whose atlas lacks some of it (`LACKING`), or whose fit holds a volume beyond
 `HELD` of the median or lies further from it than `NEAR`, is left to its median shape.
+
+A femur's place is not in the medians, as the scans cut it where they happen to end, but its head sits in its hip bone's
+socket. The scans mostly hold only the top of it, so a side's size is uncertain: both femurs take one size, each side's
+weighed by how long a piece of it the scans hold. Each group's femur carries the middle of its head as `<group>.head`
+and the turn it was given from the atlas's as `<group>.turn`, and `<shapes dir>/atlas/<sex>/sockets.npz`
+holds points of the atlas's hip bone as `hip_<side>.points` and the middle of the head it holds as `hip_<side>.socket`,
+for `assemble.py` to lay those points on the body's hip bone and the femur's head into its socket, the femur turned as
+the atlas holds it to its hip bone.
 
 Writes `<shapes dir>/atlas/<sex>/<structure>.npz` as `shapes.py` writes its shapes, and `<shapes dir>/atlas.csv`, a row
 per structure and sex with the atlas's parts, and of every group the volume held beside the median, how far the median
@@ -29,7 +39,7 @@ from scipy import spatial
 
 import shapes
 from assemble import holds
-from atlas import Atlas
+from atlas import Atlas, head, rounds, similar, smoothed
 
 SEGMENTS = dict(
     lung_upper_lobe_right=('right_apical', 'right_posterior', 'right_anterior'),
@@ -96,18 +106,16 @@ AGE, BUILD = 30, 'middling'
 # Smoothing a fit's moves draws it a little within the median's surface, which costs a thin structure much of its
 # volume: a fit is then pushed out along its normals to hold the median's volume, by this many mm at most.
 INFLATE = 2.0
+# The medians are noisy at a few mm, where the atlas is not: how far, in mm, each median shape is smoothed over before
+# the atlas is fitted to it, so a fit takes the medians' size and form but keeps the atlas's detail.
+NOISE = 5.0
+# How far, in mm, a fit is smoothed over at last, rid of the ripples it takes from following the median closely.
+RIPPLE = 3.0
 # A vertex moves as the median's nearest this many vertices move.
 NEIGHBOURS = 8
 ROUNDS = 40
-
-
-def similar(a, b):
-    """The turn, scale and move that best carry points `a` onto `b`."""
-    ma, mb = a.mean(0), b.mean(0)
-    u, s, vt = np.linalg.svd((b - mb).T @ (a - ma))
-    d = np.sign(np.linalg.det(u @ vt))
-    turn = u @ np.diag([1, 1, d]) @ vt
-    return turn, (s * [1, 1, d]).sum() / ((a - ma) ** 2).sum(), mb
+# How many points of the atlas's hip bone find where its socket lies in the body's.
+SOCKET_POINTS = 4000
 
 
 def scaled(vertices, points):
@@ -154,12 +162,15 @@ def made(job):
     if base is None or not names: return structure, sex, None, [dict(report, kept='no group or no parts')]
     long = structure in LONG
     vertices, triangles, atlas_ml = atlas.solid(names, CLOSE.get(structure, 2), ACROSS.get(structure, ()))
-    points = arrays[base].astype(float)
+    count = rounds(arrays[base].astype(float), arrays['faces'], NOISE)
+    clean = {key: smoothed(arrays[key].astype(float), arrays['faces'], count) for key in keys}
+    points = clean[base]
     if long: fitted = {key: scaled(vertices, arrays[key].astype(float)) for key in keys}
     else:
         fitted = shapes.fit(vertices, shapes.smoother(triangles, len(vertices)), points)[0]
-        fitted = {key: fitted if key == base else moved(fitted, points, arrays[key].astype(float)) for key in keys}
-        fitted = {key: inflated(vertices, triangles, float(rows[key]['median_ml'])) for key, vertices in fitted.items()}
+        fitted = {key: fitted if key == base else moved(fitted, points, clean[key]) for key in keys}
+        finish = rounds(fitted[base], triangles, RIPPLE)
+        fitted = {key: inflated(smoothed(moves, triangles, finish), triangles, float(rows[key]['median_ml'])) for key, moves in fitted.items()}
     out, reports, kept = dict(faces=triangles.astype(np.int32)), [], True
     for key in keys:
         held = shapes.volume(fitted[key], triangles) / float(rows[key]['median_ml'])
@@ -170,9 +181,37 @@ def made(job):
         reports.append(dict(report, group=key, atlas_ml=round(atlas_ml, 1), vertices=len(vertices), shape_ml=round(shapes.volume(fitted[key], triangles), 1),
                             median_ml=rows[key]['median_ml'], reach_mm=round(reach, 2), kept='yes' if not fails else ', '.join(fails)))
         out[key] = fitted[key].astype(np.float32)
+        if long:
+            turn, scale, middle = similar(vertices, fitted[key])
+            out[f'{key}.head'] = (scale * (head(vertices)[0] - vertices.mean(0)) @ turn.T + middle).astype(np.float32)
+            out[f'{key}.scale'], out[f'{key}.held'] = np.float32(scale), np.float32(np.ptp(arrays[key][:, 2]))
+            out[f'{key}.turn'] = turn.astype(np.float32)
         if f'{key}.cortex' in arrays:
             out[f'{key}.cortex'] = arrays[f'{key}.cortex'][spatial.cKDTree(arrays[key]).query(fitted[key])[1]]
     return structure, sex, out if kept else None, reports
+
+
+def paired(femurs):
+    """Both femurs of a sex scaled alike, about their heads: by each side's scale, weighed by how much of it the scans hold."""
+    for key in [key for key in femurs['femur_left'] if '.' not in key and key != 'faces' and key in femurs['femur_right']]:
+        sides = [femurs[side] for side in ('femur_left', 'femur_right')]
+        shared = sum(float(s[f'{key}.scale'] * s[f'{key}.held']) for s in sides) / sum(float(s[f'{key}.held']) for s in sides)
+        for s in sides:
+            s[key] = (s[f'{key}.head'] + (s[key] - s[f'{key}.head']) * shared / s[f'{key}.scale']).astype(np.float32)
+            s[f'{key}.scale'] = np.float32(shared)
+
+
+def sockets(shapes_dir, atlas_dir):
+    """Where each femur's head sits in the atlas's hip bone, beside points of that hip bone to find it by."""
+    for sex in ('f', 'm'):
+        atlas, out = Atlas(os.path.join(atlas_dir, f'3d-vh-{sex}-united.glb')), {}
+        for side in ('left', 'right'):
+            femur = atlas.solid(atlas.named(PARTS[f'femur_{side}']), across=ACROSS[f'femur_{side}'])[0]
+            hip = atlas.solid(atlas.named(PARTS[f'hip_{side}']))[0]
+            out[f'hip_{side}.points'] = hip[np.random.default_rng(0).permutation(len(hip))[:SOCKET_POINTS]].astype(np.float32)
+            out[f'hip_{side}.socket'] = head(femur)[0].astype(np.float32)
+        os.makedirs(os.path.join(shapes_dir, 'atlas', sex), exist_ok=True)
+        np.savez_compressed(os.path.join(shapes_dir, 'atlas', sex, 'sockets.npz'), **out)
 
 
 if __name__ == '__main__':
@@ -196,12 +235,19 @@ if __name__ == '__main__':
         writer = csv.DictWriter(file, columns)
         writer.writeheader()
         writer.writerows(others)
+    def save(sex, structure, out):
+        os.makedirs(os.path.join(shapes_dir, 'atlas', sex), exist_ok=True)
+        np.savez_compressed(os.path.join(shapes_dir, 'atlas', sex, f'{structure}.npz'), **out)
+    femurs = {'f': {}, 'm': {}}
     # a worker the system kills for memory breaks this pool and stops the run, where `multiprocessing.Pool` waits forever
     with futures.ProcessPoolExecutor(jobs, max_tasks_per_child=1) as pool:
         for structure, sex, out, reports in (done.result() for done in futures.as_completed([pool.submit(made, job) for job in work])):
-            if out is not None:
-                os.makedirs(os.path.join(shapes_dir, 'atlas', sex), exist_ok=True)
-                np.savez_compressed(os.path.join(shapes_dir, 'atlas', sex, f'{structure}.npz'), **out)
+            if out is not None and structure in LONG: femurs[sex][structure] = out
+            elif out is not None: save(sex, structure, out)
             with open(listed, 'a', newline='') as file: csv.DictWriter(file, columns, restval='').writerows(reports)
             print(f"{sex} {structure}: {'kept' if out is not None else 'left to the median: ' + '; '.join(sorted({r['kept'] for r in reports if r['kept'] != 'yes'}))}", flush=True)
+    for sex, fitted in femurs.items():
+        if len(fitted) == 2: paired(fitted)
+        for structure, out in fitted.items(): save(sex, structure, out)
+    if not only or {'femur_left', 'femur_right', 'hip_left', 'hip_right'} & set(only): sockets(shapes_dir, atlas_dir)
     print(f'written {listed}')

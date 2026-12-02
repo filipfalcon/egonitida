@@ -7,12 +7,15 @@ grows, ahead as y grows and up as z grows.
 import json, re, struct
 
 import numpy as np
-from scipy import ndimage
+from scipy import ndimage, sparse
 from skimage import measure
 
 # A solid's cell, in mm; how many cells its parts' gaps are sealed by before its outside is found; and how much finer
 # than the side of a cube of its volume its surface is, in cells at most `COARSEST`.
 CELL, SEAL, FINENESS, COARSEST = 1.0, 2, 40, 3
+# How far, in mm, a solid's surface is smoothed over to rid it of the cells' stairs; and how many rounds of Taubin's
+# smoothing reach as far as an edge, as each takes off little.
+STAIRS, ROUND = 2.0, 10
 KINDS = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
 SIZES = dict(SCALAR=1, VEC2=2, VEC3=3, VEC4=4, MAT4=16)
 
@@ -79,7 +82,7 @@ class Atlas:
         sealed, and everything the outside does not reach is inside. A hollow part open at its ends, a long bone, a
         vessel, a chamber of the heart or the bowel, is filled too where a slice across it rings it round, the slices
         lying across each axis of `across`. Gaps narrower than twice `close` cells are closed, cavities filled, and
-        only the largest piece kept."""
+        only the largest piece kept, its surface smoothed over `STAIRS` mm."""
         parts = [self.part(name) for name in names]
         vertices = np.concatenate([part[0] for part in parts])
         triangles = np.concatenate([part[1] + sum(len(other[0]) for other in parts[:i]) for i, part in enumerate(parts)])
@@ -100,7 +103,53 @@ class Atlas:
         size = inside.sum() * CELL ** 3
         step = int(np.clip(round(size ** (1 / 3) / FINENESS / CELL), 1, COARSEST))
         points, faces, _, _ = measure.marching_cubes(ndimage.gaussian_filter(inside.astype(float), 0.7), 0.5, step_size=step)
-        return points * CELL + low, faces, size / 1000
+        points = points * CELL + low
+        return smoothed(points, faces, rounds(points, faces, STAIRS)), faces, size / 1000
+
+
+def rounds(vertices, triangles, reach):
+    """How many rounds of `smoothed` reach `reach` mm over a mesh of these edges: as many as `ROUND` times the square of
+    how many edges long `reach` is."""
+    edge = np.linalg.norm(vertices[triangles[:, 0]] - vertices[triangles[:, 1]], axis=1).mean()
+    return int(np.ceil(ROUND * (reach / edge) ** 2))
+
+
+def smoothed(vertices, triangles, count):
+    """`vertices` each made more like their neighbours `count` times, by Taubin's rule, which does not shrink them."""
+    a, b = np.concatenate([triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]]).T
+    near = sparse.coo_matrix((np.ones(len(a) * 2), (np.r_[a, b], np.r_[b, a])), shape=(len(vertices),) * 2).tocsr()
+    near.data[:] = 1
+    near = sparse.diags(1 / np.asarray(near.sum(1)).ravel()) @ near
+    for _ in range(count):
+        for step in (0.5, -0.53):
+            vertices = vertices + step * (near @ vertices - vertices)
+    return vertices
+
+
+def similar(a, b):
+    """The turn, scale and middle that best carry points `a` onto `b`: `scale * (a - a.mean(0)) @ turn.T + middle`."""
+    ma, mb = a.mean(0), b.mean(0)
+    u, s, vt = np.linalg.svd((b - mb).T @ (a - ma))
+    d = np.sign(np.linalg.det(u @ vt))
+    turn = u @ np.diag([1, 1, d]) @ vt
+    return turn, (s * [1, 1, d]).sum() / ((a - ma) ** 2).sum(), mb
+
+
+def ball(points):
+    """The middle and radius of the sphere nearest `points`."""
+    solved = np.linalg.lstsq(np.c_[2 * points, np.ones(len(points))], (points ** 2).sum(1), rcond=None)[0]
+    return solved[:3], float(np.sqrt(solved[3] + solved[:3] @ solved[:3]))
+
+
+def head(vertices):
+    """The middle and radius of a femur's head: the ball atop its half nearer the body's middle, with its neck left off."""
+    medial = vertices[:, 0] * -np.sign(vertices[:, 0].mean()) > -abs(vertices[:, 0].mean())
+    top = vertices[medial][np.argmax(vertices[medial, 2])]
+    middle, radius = ball(vertices[np.linalg.norm(vertices - top, axis=1) < 30])
+    for _ in range(10):
+        near = np.abs(np.linalg.norm(vertices - middle, axis=1) - radius) < radius * 0.15
+        middle, radius = ball(vertices[near & (vertices[:, 2] > middle[2] - radius * 0.3)])
+    return middle, radius
 
 
 def sampled(vertices, triangles, step):
