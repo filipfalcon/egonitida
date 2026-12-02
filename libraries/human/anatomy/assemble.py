@@ -2,8 +2,9 @@
 
 anatomy/.venv/bin/python anatomy/assemble.py <shapes dir> <medians.csv> <out.obj> <m|f> <build or any> <age>
 
-Takes each CT structure's shape of the group holding `<age>` and puts it where its middle lies from the first lumbar
-vertebra's by the same group's medians; a structure with no shape or no place in the group is named and left out.
+Takes each CT structure's shape of the group holding `<age>`, the atlas's fitted by `organs.py` where there is one, and
+puts it where its middle lies from the first lumbar vertebra's by the same group's medians; a structure with no shape
+or no place in the group is named and left out.
 Writes a Wavefront OBJ in metres, an object per structure, Y up and the body facing +Z, which Blender imports facing
 the front view.
 """
@@ -27,7 +28,8 @@ if __name__ == '__main__':
     lines, offset, left = [], 1, []
     for name in sorted(os.listdir(os.path.join(shapes, 'ct'))):
         structure = name.removesuffix('.npz')
-        arrays = np.load(os.path.join(shapes, 'ct', name))
+        fitted = os.path.join(shapes, 'atlas', sex, name)
+        arrays = np.load(fitted if os.path.exists(fitted) else os.path.join(shapes, 'ct', name))
         key = next((key for key in arrays if key.startswith(f"{sex}_{build or 'any'}_") and '.' not in key and holds(key.split('_')[-1], age)), None)
         if key is None or len(where.get(structure, {})) < 3:
             left.append(structure); continue
